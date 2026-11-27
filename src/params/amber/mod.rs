@@ -367,7 +367,7 @@ pub fn populate_peptide_ff_and_q(
                             if charge.type_in_res == AtomTypeInRes::H("H".to_string())
                                 || charge.type_in_res == AtomTypeInRes::H("HA".to_string())
                             {
-                                atom.force_field_type = Some("HB2".to_string());
+                                atom.force_field_type = Some(charge.ff_type.clone());
                                 atom.partial_charge = Some(charge.charge);
 
                                 found = true;

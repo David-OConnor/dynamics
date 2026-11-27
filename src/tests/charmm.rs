@@ -264,6 +264,46 @@ fn opls_protein_uses_shared_stages_and_embedded_parameters() {
     assert!(topology.contains("[ pairs ]"));
 }
 
+/// Crystal structures often leave side chains unresolved. OPLS parameterizes the atoms present,
+/// as Amber does, rather than rejecting the residue.
+#[test]
+fn opls_protein_with_a_truncated_side_chain() {
+    let reference = load_reference();
+    let mut molecule = ubiquitin(&reference);
+    // Lys 6, resolved only through CB.
+    let lys = &reference.residues[5];
+    let removed: Vec<u32> = molecule
+        .atoms
+        .iter()
+        .filter(|a| {
+            lys.atom_sns.contains(&a.serial_number)
+                && a.type_in_res_general.as_deref().is_some_and(|n| {
+                    ["CG", "CD", "CE", "NZ"].contains(&n)
+                        || ["HG", "HD", "HE", "HZ"].iter().any(|p| n.starts_with(p))
+                })
+        })
+        .map(|a| a.serial_number)
+        .collect();
+    assert_eq!(removed.len(), 13);
+    molecule
+        .atoms
+        .retain(|a| !removed.contains(&a.serial_number));
+    molecule
+        .bonds
+        .retain(|b| !removed.contains(&b.atom_0_sn) && !removed.contains(&b.atom_1_sn));
+    for res in molecule.residues.as_mut().unwrap() {
+        res.atom_sns.retain(|sn| !removed.contains(sn));
+    }
+
+    let set = FfParamSet::new_opls().unwrap();
+    let options = crate::params::ParameterizationOptions::local_only();
+    let typed = set.assign_atom_types(&molecule, &options).unwrap();
+    typed.assign_parameters(&set.nonbonded_rules).unwrap();
+    // Ubiquitin is neutral; this drops the Lys ammonium.
+    let q: f32 = typed.assign_partial_charges().unwrap().values.iter().sum();
+    assert!((q + 1.).abs() < 0.005, "{q}");
+}
+
 #[test]
 fn opls_protein_recovers_a_residue_bond_missed_by_distance_inference() {
     let reference = load_reference();

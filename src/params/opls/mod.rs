@@ -61,6 +61,9 @@ pub(crate) mod nucleic;
 mod small_mol;
 mod smarts;
 
+/// Template atoms a residue can't be parameterized without, even when its side chain is absent.
+const BACKBONE: [&str; 5] = ["N", "CA", "C", "O", "OXT"];
+
 fn error(message: impl AsRef<str>) -> ParamError {
     ParamError::new(message.as_ref())
 }
@@ -186,6 +189,7 @@ impl OplsSet {
         let names: Vec<_> = atoms.iter().map(name).collect();
         let mut members = Vec::new();
         let mut aas = Vec::new();
+        let mut res_sns = Vec::new();
         let mut owner = vec![usize::MAX; n];
         for res in residues {
             let ResidueType::AminoAcid(aa) = res.res_type else {
@@ -210,6 +214,7 @@ impl OplsSet {
 
             members.push(ids);
             aas.push(aa);
+            res_sns.push(res.serial_number);
         }
         if owner.contains(&usize::MAX) {
             return Err(error(
@@ -396,6 +401,58 @@ impl OplsSet {
                         names[i]
                     )));
                 }
+            }
+
+            // Crystal structures often leave side chains unresolved past some atom. As with
+            // Amber, parameterize the atoms present: drop the absent heavy atoms and their
+            // hydrogens from this residue's template. Terms that reference them are skipped
+            // when resolving, below.
+            let missing: BTreeSet<String> = template
+                .atoms
+                .iter()
+                .filter(|a| !a.name.starts_with('H') && !mapped.contains_key(&(ri, a.name.clone())))
+                .map(|a| a.name.clone())
+                .collect();
+
+            if !missing.is_empty() {
+                if let Some(a) = missing.iter().find(|a| BACKBONE.contains(&a.as_str())) {
+                    return Err(error(format!("OPLS {label} is missing {a}")));
+                }
+
+                let orphan_hs: BTreeSet<String> = template
+                    .bonds
+                    .iter()
+                    .filter_map(|(a, b)| {
+                        if missing.contains(a) && b.starts_with('H') {
+                            Some(b.clone())
+                        } else if missing.contains(b) && a.starts_with('H') {
+                            Some(a.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let dropped = |name: &String| missing.contains(name) || orphan_hs.contains(name);
+                let q_dropped: f32 = template
+                    .atoms
+                    .iter()
+                    .filter(|a| dropped(&a.name))
+                    .map(|a| a.charge)
+                    .sum();
+                template.atoms.retain(|a| !dropped(&a.name));
+
+                let dq = -q_dropped;
+                let charge_note = if dq.abs() > 1e-3 {
+                    format!(" Residue net charge changes by {dq:+.3} e.")
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "OPLS {label} #{}: side-chain atoms {missing:?} are absent; \
+                     parameterizing without them.{charge_note}",
+                    res_sns[ri]
+                );
             }
 
             // Crystal coordinates can be distorted enough for distance-based

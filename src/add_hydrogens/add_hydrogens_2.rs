@@ -115,6 +115,15 @@ fn tetra_atoms_2(center: Vec3, atom_0: Vec3, atom_1: Vec3, len: f64) -> (Vec3, V
     }
 }
 
+/// The Cβ position of an L-amino acid with ideal geometry, from its backbone atoms.
+/// Coefficients are the standard fit used to place virtual Cβ atoms, e.g. in ProteinMPNN.
+fn ideal_cb(n: Vec3, ca: Vec3, c: Vec3) -> Vec3 {
+    let b = ca - n;
+    let c = c - ca;
+    let a = b.cross(c);
+    ca + a * -0.58273431 + b * 0.56802827 + c * -0.54067466
+}
+
 /// Find the position of the third planar (SP2) atom.
 fn planar_posit(posit_center: Vec3, bond_0: Vec3, bond_1: Vec3, len: f64) -> Vec3 {
     let bond_0_unit = bond_0.to_normalized();
@@ -179,6 +188,15 @@ fn get_prev_bonds(
     let next_to_2after = (atom_next.1.posit - atom_2_after.posit).to_normalized();
 
     Ok((this_to_next, next_to_2after))
+}
+
+/// A side-chain atom whose heavy-atom neighbors weren't resolved in the input (e.g. a Glu CB with
+/// nothing past it) has more free valences than its residue template has hydrogen names, so the
+/// names repeat. Add only the hydrogens the template names, leaving the missing atom's site empty.
+fn named_already(hydrogens_this_parent: &[AtomGeneric], name: &AtomTypeInRes) -> bool {
+    hydrogens_this_parent
+        .iter()
+        .any(|h| h.type_in_res.as_ref() == Some(name))
 }
 
 /// Add hydrogens for side chains or hetero atoms; this is more general than the initial logic that takes
@@ -268,9 +286,13 @@ fn add_h_sc_het(
                             Quaternion::from_axis_angle(bond_prev, -dihedral + TAU / 6.);
                         let rotator = rotator_b * rotator_a;
 
+                        let start = hydrogens.len();
                         for (i, tetra_bond) in [TETRA_B, TETRA_C, TETRA_D].into_iter().enumerate() {
                             let at = h_type_in_res_sidechain(i, parent_tir, aa, digit_map)?;
                             let Some(at) = at else { continue };
+                            if named_already(&hydrogens[start..], &at) {
+                                continue;
+                            }
                             hydrogens.push(AtomGeneric {
                                 posit: atom.posit + rotator.rotate_vec(tetra_bond) * LEN_C_H,
                                 type_in_res: Some(at),
@@ -516,11 +538,15 @@ fn add_h_sc_het(
                             let rotator_b = Quaternion::from_axis_angle(bond_prev, -dihedral);
                             let rotator = rotator_b * rotator_a;
 
+                            let start = hydrogens.len();
                             for (i, tetra_bond) in
                                 [TETRA_B, TETRA_C, TETRA_D].into_iter().enumerate()
                             {
                                 let at = h_type_in_res_sidechain(i, parent_tir, aa, digit_map)?;
                                 let Some(at) = at else { continue };
+                                if named_already(&hydrogens[start..], &at) {
+                                    continue;
+                                }
                                 hydrogens.push(AtomGeneric {
                                     posit: atom.posit + rotator.rotate_vec(tetra_bond) * LEN_N_H,
                                     type_in_res: Some(at),
@@ -537,9 +563,13 @@ fn add_h_sc_het(
                             let rotator_b = Quaternion::from_axis_angle(bond_prev, -dihedral);
                             let rotator = rotator_b * rotator_a;
 
+                            let start = hydrogens.len();
                             for (i, planar_bond) in [PLANAR3_B, PLANAR3_C].into_iter().enumerate() {
                                 let at = h_type_in_res_sidechain(i, parent_tir, aa, digit_map)?;
                                 let Some(at) = at else { continue };
+                                if named_already(&hydrogens[start..], &at) {
+                                    continue;
+                                }
                                 hydrogens.push(AtomGeneric {
                                     posit: atom.posit + rotator.rotate_vec(planar_bond) * LEN_N_H,
                                     type_in_res: Some(at),
@@ -777,8 +807,7 @@ fn handle_backbone(
         )));
     }
 
-    if posits_sc.is_empty() {
-        // This generally means the residue is Glycine, which doesn't have a sidechain.
+    if posits_sc.is_empty() && aa == &AminoAcid::Gly {
         // Glycine is unique, having 2 H atoms attached to its Cα. It has correspondingly
         // different HA labels. (HA2 and HA3, vice the plain HA).
         // Add 2 H in a tetrahedral config.
@@ -801,16 +830,23 @@ fn handle_backbone(
         return Ok((dihedral, Some((c_p_posit, c_alpha_posit))));
     }
 
-    let mut closest = (posits_sc[0] - c_alpha_posit).magnitude();
-    let mut closest_sc = posits_sc[0];
+    // Crystal structures often leave side chains unresolved, sometimes back to Cα. A
+    // non-glycine residue still has a single HA; place it opposite an ideal Cβ.
+    let closest_sc = if posits_sc.is_empty() {
+        ideal_cb(n_posit, c_alpha_posit, c_p_posit)
+    } else {
+        let mut closest = (posits_sc[0] - c_alpha_posit).magnitude();
+        let mut closest_sc = posits_sc[0];
 
-    for pos in posits_sc {
-        let dist = (*pos - c_alpha_posit).magnitude();
-        if dist < closest {
-            closest = dist;
-            closest_sc = *pos;
+        for pos in posits_sc {
+            let dist = (*pos - c_alpha_posit).magnitude();
+            if dist < closest {
+                closest = dist;
+                closest_sc = *pos;
+            }
         }
-    }
+        closest_sc
+    };
     let bond_ca_sidechain = c_alpha_posit - closest_sc;
 
     let posit_ha = c_alpha_posit
@@ -905,8 +941,127 @@ pub fn aa_data_from_coords(
 
 #[cfg(test)]
 mod tests {
+    use bio_files::ResidueEnd;
+
     use super::*;
-    use crate::add_hydrogens::bond_vecs::init_local_bond_vecs;
+    use crate::{
+        add_hydrogens::{bond_vecs::init_local_bond_vecs, make_h_digit_map},
+        params::FfParamSet,
+    };
+
+    /// Residues whose side chains weren't resolved (e.g. N-terminal residues of 2ILK) get the
+    /// hydrogens their templates name for the atoms present: one HA, unlike Gly, and two H on
+    /// a Glu CB with nothing past it.
+    #[test]
+    fn truncated_side_chains_get_template_hydrogens() {
+        init_local_bond_vecs();
+        let amber = FfParamSet::new_amber().unwrap();
+        let ff_map = amber.amber().unwrap().peptide_ff_q_map.clone().unwrap();
+        let digit_map = make_h_digit_map(&ff_map.internal, 7.0);
+
+        let make = |sn, type_in_res, element, (x, y, z)| AtomGeneric {
+            serial_number: sn,
+            posit: Vec3::new(x, y, z),
+            type_in_res: Some(type_in_res),
+            element,
+            ..Default::default()
+        };
+        // From 2ILK: Thr 6 is backbone only; Glu 9 ends at CB.
+        let thr = vec![
+            make(1, AtomTypeInRes::N, Nitrogen, (23.593, 37.890, 47.160)),
+            make(2, AtomTypeInRes::CA, Carbon, (24.333, 36.824, 47.830)),
+            make(3, AtomTypeInRes::C, Carbon, (23.544, 35.516, 47.806)),
+            make(4, AtomTypeInRes::O, Oxygen, (22.642, 35.423, 46.966)),
+        ];
+        let glu = vec![
+            make(5, AtomTypeInRes::N, Nitrogen, (17.643, 34.258, 49.056)),
+            make(6, AtomTypeInRes::CA, Carbon, (16.502, 34.071, 49.919)),
+            make(7, AtomTypeInRes::C, Carbon, (16.371, 34.933, 51.181)),
+            make(8, AtomTypeInRes::O, Oxygen, (16.444, 34.391, 52.297)),
+            make(9, AtomTypeInRes::CB, Carbon, (16.560, 32.604, 50.339)),
+        ];
+
+        for (aa, atoms, expected) in [
+            (AminoAcid::Thr, thr, vec!["H1", "H2", "H3", "HA"]),
+            (
+                AminoAcid::Glu,
+                glu,
+                vec!["H1", "H2", "H3", "HA", "HB2", "HB3"],
+            ),
+        ] {
+            let residues = [ResidueGeneric {
+                serial_number: 1,
+                res_type: ResidueType::AminoAcid(aa),
+                atom_sns: atoms.iter().map(|a| a.serial_number).collect(),
+                end: ResidueEnd::NTerminus,
+            }];
+            let refs: Vec<_> = atoms.iter().collect();
+            let (_, hydrogens, _) = aa_data_from_coords(
+                &refs,
+                &residues,
+                &residues[0].res_type,
+                None,
+                None,
+                &digit_map,
+            )
+            .unwrap();
+
+            let mut names: Vec<_> = hydrogens
+                .iter()
+                .map(|h| h.type_in_res.as_ref().unwrap().to_string())
+                .collect();
+            names.sort();
+            assert_eq!(names, expected, "{aa}");
+        }
+    }
+
+    /// With no side chain resolved, HA goes where it would with Cβ present.
+    #[test]
+    fn alpha_h_without_cb_matches_alpha_h_with_cb() {
+        init_local_bond_vecs();
+        let make = |type_in_res, (x, y, z)| AtomGeneric {
+            posit: Vec3::new(x, y, z),
+            type_in_res: Some(type_in_res),
+            ..Default::default()
+        };
+        // Gln 7 of 2ILK.
+        let atoms = [
+            make(AtomTypeInRes::N, (23.841, 34.539, 48.674)),
+            make(AtomTypeInRes::CA, (23.053, 33.315, 48.612)),
+            make(AtomTypeInRes::C, (21.669, 33.569, 49.204)),
+        ];
+        let cb = Vec3::new(23.727, 32.035, 49.051);
+        let refs: Vec<_> = atoms.iter().collect();
+        let h_default = AtomGeneric {
+            element: Hydrogen,
+            ..Default::default()
+        };
+
+        let ha = |posits_sc: &[Vec3]| {
+            let mut hydrogens = Vec::new();
+            handle_backbone(
+                &mut hydrogens,
+                &refs,
+                posits_sc,
+                None,
+                None,
+                &h_default,
+                &AminoAcid::Gln,
+            )
+            .unwrap();
+            let alpha: Vec<_> = hydrogens
+                .iter()
+                .filter(
+                    |h| matches!(&h.type_in_res, Some(AtomTypeInRes::H(n)) if n.starts_with("HA")),
+                )
+                .collect();
+            assert_eq!(alpha.len(), 1);
+            assert_eq!(alpha[0].type_in_res, Some(AtomTypeInRes::H("HA".into())));
+            alpha[0].posit
+        };
+
+        assert!((ha(&[]) - ha(&[cb])).magnitude() < 0.1);
+    }
 
     #[test]
     fn uncapped_n_termini_receive_ammonium_hydrogens() {
