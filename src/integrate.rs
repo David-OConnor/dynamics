@@ -153,14 +153,14 @@ impl MdState {
                 }
 
                 // ------- Below: Compute new forces and accelerations.
-                if log_time {
-                    start = Instant::now();
-                }
-
                 self.reset_f_acc_pe_virial();
                 self.apply_all_forces(dev, &external_force);
                 if self.force_error.is_some() {
                     return;
+                }
+
+                if log_time {
+                    start = Instant::now();
                 }
 
                 // Applying from our pre-reset calcs.
@@ -174,19 +174,7 @@ impl MdState {
                     &self.barostat.virial.to_kcal_mol(),
                 );
 
-                if let Some(bc) = &self.cfg.barostat_cfg {
-                    self.barostat.apply_isotropic(
-                        dt as f64,
-                        pressure,
-                        self.cfg.temp_target as f64,
-                        bc,
-                        &mut self.cell,
-                        &mut self.atoms,
-                        &mut self.water,
-                        &self.water_model,
-                    );
-                    self.regen_pme(dev);
-                }
+                self.apply_barostat(dev, dt, pressure);
 
                 if log_time {
                     let elapsed = start.elapsed().as_micros() as u64;
@@ -294,19 +282,7 @@ impl MdState {
                 // Barostat runs last in VV: velocities are fully updated and the thermostat has
                 // already set the correct KE, so the box/coordinate scaling happens cleanly.
                 // Scaled positions feed into the next step's force computation.
-                if let Some(bc) = &self.cfg.barostat_cfg {
-                    self.barostat.apply_isotropic(
-                        dt as f64,
-                        pressure,
-                        self.cfg.temp_target as f64,
-                        bc,
-                        &mut self.cell,
-                        &mut self.atoms,
-                        &mut self.water,
-                        &self.water_model,
-                    );
-                    self.regen_pme(dev);
-                }
+                self.apply_barostat(dev, dt, pressure);
 
                 if log_time {
                     let elapsed = start.elapsed().as_micros() as u64;
@@ -390,20 +366,7 @@ impl MdState {
                     self.computation_time.integration_sum += elapsed;
                 }
 
-                if let Some(bc) = &self.cfg.barostat_cfg {
-                    // todo temp
-                    self.barostat.apply_isotropic(
-                        dt as f64,
-                        pressure,
-                        self.cfg.temp_target as f64,
-                        bc,
-                        &mut self.cell,
-                        &mut self.atoms,
-                        &mut self.water,
-                        &self.water_model,
-                    );
-                    self.regen_pme(dev);
-                }
+                self.apply_barostat(dev, dt, pressure);
 
                 pressure
             }
@@ -440,9 +403,8 @@ impl MdState {
         // We keeping the cell centered on the dynamics atoms. Note that we don't change the dimensions,
         // as these are under management by the barostat.
         if self.cfg.recenter_sim_box && self.step_count.is_multiple_of(CENTER_SIMBOX_RATIO) {
+            // PME positions are relative to the cell origin. The mesh depends only on its size.
             self.cell.recenter(&self.atoms);
-            // todo: Will this interfere with carrying over state from the previous step?
-            self.regen_pme(dev);
         }
 
         if self.step_count.is_multiple_of(RESET_ANGLE_RATIO) && self.step_count != 0 {
@@ -452,26 +414,36 @@ impl MdState {
         }
 
         if !self.solvent_only_sim_at_init {
-            if self.step_count.is_multiple_of(1_000) {
-                // self.print_ambient_data(pressure);
-            }
-
-            let start = Instant::now(); // Not sure how else to handle. (Option would work)
+            let start = Instant::now();
             self.handle_snapshots(pressure as f32);
-
-            if log_time {
-                let elapsed = start.elapsed().as_micros() as u64;
-                self.computation_time.snapshot_sum += elapsed;
-            }
-
-            if log_time {
-                let elapsed = start_entire_step.elapsed().as_micros() as u64;
-                self.computation_time.total += elapsed;
-            }
+            self.computation_time.snapshot_sum += start.elapsed().as_micros() as u64;
+            self.computation_time.total += start_entire_step.elapsed().as_micros() as u64;
         }
 
         if self.cfg.overrides.snapshots_during_equilibration && self.solvent_only_sim_at_init {
             self.handle_snapshots(pressure as f32);
+        }
+    }
+
+    fn apply_barostat(&mut self, dev: &ComputationDevice, dt: f32, pressure: f64) {
+        let Some(cfg) = &self.cfg.barostat_cfg else {
+            return;
+        };
+
+        let extent = self.cell.extent;
+        self.barostat.apply_isotropic(
+            dt as f64,
+            pressure,
+            self.cfg.temp_target as f64,
+            cfg,
+            &mut self.cell,
+            &mut self.atoms,
+            &mut self.water,
+            &self.water_model,
+        );
+
+        if self.cell.extent != extent {
+            self.regen_pme(dev);
         }
     }
 
@@ -516,6 +488,7 @@ impl MdState {
     /// Half kick for non-solvent and solvent. We call this one or more time
     /// in the various integration approaches. Updates kinetic energy.
     fn kick_and_calc_accel(&mut self, dt: f32) {
+        let mut clamped = 0;
         for (i, a) in self.atoms.iter_mut().enumerate() {
             if a.static_ {
                 continue;
@@ -535,10 +508,12 @@ impl MdState {
                 }
 
                 a.accel = a.accel.to_normalized() * MAX_ACCEL;
+                clamped += 1;
             }
 
             a.vel += a.accel * dt;
         }
+        self.log_acceleration_clamps(clamped);
 
         let (accel_conv_o, accel_conv_h) = self.water_model.accel_conversions();
 

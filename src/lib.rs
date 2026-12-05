@@ -92,6 +92,7 @@ pub mod params;
 pub use params::amber::charges as partial_charge_inference;
 mod prep;
 
+mod run_log;
 mod simd;
 pub mod snapshot;
 mod solvent;
@@ -176,8 +177,6 @@ pub use solvent::{
 use crate::gpu_interface::{ForcesPositsGpu, GpuKernels, PerNeighborGpu};
 #[cfg(feature = "hip")]
 pub use crate::hip::{HipError, HipStream};
-
-use crate::solvent::{WaterMolx8, WaterMolx16};
 use crate::{
     alchemical::StateAlchemical,
     barostat::Barostat,
@@ -185,7 +184,10 @@ use crate::{
     non_bonded::{CHARGE_UNIT_SCALER, LjTables, NonBondedPair},
     params::FfParamSet,
     snapshot::Snapshot,
-    solvent::{init::water_mols_from_template_in_region_avoiding, octanol::octanol_mols_from_gro},
+    solvent::{
+        WaterMolx8, WaterMolx16, init::water_mols_from_template_in_region_avoiding,
+        octanol::octanol_mols_from_gro,
+    },
     util::{ComputationTime, ComputationTimeSums, build_adjacency_list},
 };
 pub use crate::{
@@ -722,6 +724,7 @@ pub struct MdState {
     output_dir: Option<std::path::PathBuf>,
     output_dt: f32,
     energy_output: Vec<(f64, [f64; 4])>,
+    run_log: Option<run_log::RunLog>,
 }
 
 impl MdState {
@@ -1380,23 +1383,13 @@ impl MdState {
             let compute_spme_every_step = self.alchemical.mol_idx.is_some();
 
             if compute_spme_every_step || self.step_count.is_multiple_of(SPME_RATIO) {
-                // Compute SPME recip forces as usual, and cache for use in steps where we don't.
-
-                // Note: This relies on SPME_RATIO being divisible by COMPUTATION_TIME_RATIO.
-                // It will produce inaccurate results otherwise.
-                if log_time {
-                    start = Instant::now();
-                }
-
+                // Track every PME call to avoid sampling only steps that run it.
+                let start = Instant::now();
                 let data = self.handle_spme_recip(dev);
+                self.computation_time.ewald_long_range_sum += start.elapsed().as_micros() as u64;
 
                 if !compute_spme_every_step && SPME_RATIO != 1 {
                     self.spme_force_prev = Some(data);
-                }
-
-                if log_time {
-                    let elapsed = start.elapsed().as_micros() as u64;
-                    self.computation_time.ewald_long_range_sum += elapsed;
                 }
             } else {
                 // Use the previously-cached SPME forces.

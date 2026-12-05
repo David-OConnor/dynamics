@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, BufWriter, ErrorKind, Write},
     path::Path,
+    time::Instant,
 };
 
 #[cfg(feature = "encode")]
@@ -848,6 +849,7 @@ impl MdState {
         }
 
         self.handle_ss_file_writes();
+        self.update_run_log(pressure);
     }
 
     fn handle_ss_file_writes(&mut self) {
@@ -858,10 +860,16 @@ impl MdState {
 
     /// Save the initial structure and settings before stepping a run of known length.
     pub fn start_run_output(&mut self, n_steps: usize, dt: f32) -> io::Result<&Path> {
+        self.open_run_output(Some(n_steps), dt)
+    }
+
+    fn open_run_output(&mut self, n_steps: Option<usize>, dt: f32) -> io::Result<&Path> {
         if self.output_dir.is_none() {
             let dir = bio_files::md_out::create_run_dir("dynamics")?;
-            self.cfg.save_mdp(&dir.join("md.mdp"), n_steps, dt)?;
+            self.cfg
+                .save_mdp(&dir.join("md.mdp"), n_steps.unwrap_or(self.step_count), dt)?;
             self.save_run_gro(&dir.join("conf.gro"))?;
+            self.run_log = Some(crate::run_log::RunLog::new(&dir, self, n_steps, dt)?);
             self.output_dir = Some(dir);
             self.output_dt = dt;
         }
@@ -871,11 +879,17 @@ impl MdState {
 
     /// Save the final structure and flush remaining snapshots.
     pub fn finish_run_output(&mut self) -> io::Result<Option<&Path>> {
-        let result = self.write_snapshot_queues();
-        if let Some(dir) = &self.output_dir {
-            self.save_run_gro(&dir.join("confout.gro"))?;
-        }
+        let start = Instant::now();
+        let snapshots = self.write_snapshot_queues();
+        let result = self
+            .output_dir
+            .as_ref()
+            .map_or(Ok(()), |dir| self.save_run_gro(&dir.join("confout.gro")))
+            .and(snapshots);
+        self.log_output_write_time(start.elapsed());
+        let log_result = self.finish_run_log(result.as_ref().err());
         result?;
+        log_result?;
 
         Ok(self.output_dir.as_deref())
     }
@@ -925,9 +939,11 @@ impl MdState {
 
     /// Flush queued trajectory and energy output.
     pub fn flush_snapshot_queues(&mut self) {
+        let start = Instant::now();
         if let Err(e) = self.write_snapshot_queues() {
             eprintln!("Error writing Dynamics output: {e}");
         }
+        self.log_output_write_time(start.elapsed());
     }
 
     fn write_snapshot_queues(&mut self) -> io::Result<()> {
@@ -941,7 +957,7 @@ impl MdState {
 
         if self.output_dir.is_none() {
             let dt = (self.time / self.step_count.max(1) as f64) as f32;
-            self.start_run_output(self.step_count, dt)?;
+            self.open_run_output(None, dt)?;
         }
         let dir = self.output_dir.as_deref().unwrap();
 

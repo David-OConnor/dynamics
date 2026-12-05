@@ -27,6 +27,8 @@ const KB_BAR_A3_PER_K: f64 = 138.064_9;
 
 pub const PRESSURE_DEFAULT: f32 = 1.; // Bar
 pub const TAU_PRESSURE_DEFAULT: f32 = 5.; // ps
+// Disabled until pressure measurements are fixed.
+pub(crate) const PRESSURE_SCALING_ENABLED: bool = false;
 
 #[cfg_attr(feature = "encode", derive(Encode, Decode))]
 #[derive(Debug, Clone, PartialEq)]
@@ -355,7 +357,6 @@ impl Barostat {
         (dlnv / 3.0).exp()
     }
 
-    #[allow(unused)]
     pub(crate) fn apply_isotropic(
         &mut self,
         dt_ps: f64,
@@ -367,8 +368,9 @@ impl Barostat {
         waters: &mut [WaterMolOpc],
         water_model: &WaterModel,
     ) {
-        // todo: Temporarily disabled  barostat, until pressure measurements are fixed
-        return;
+        if !PRESSURE_SCALING_ENABLED {
+            return;
+        }
 
         let vol_a3 = simbox.volume() as f64;
         let lam = self.scale_factor(p_inst_bar, dt_ps, temp_k, vol_a3, cfg); // λ for lengths (not volume)

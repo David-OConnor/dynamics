@@ -86,7 +86,7 @@ impl Display for ComputationTime {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         writeln!(
             f,
-            "Computation time from {} steps, averaged per step, sampled every {COMPUTATION_TIME_RATIO} steps:",
+            "Time per step over {} steps (bonded, short-range, integration and coupling sampled every {COMPUTATION_TIME_RATIO} steps):",
             self.step_count
         )?;
 
@@ -107,7 +107,8 @@ impl Display for ComputationTime {
 
         writeln!(f, "--Integration: {} μs", self.integration)?;
         writeln!(f, "--Baro/Thermo: {} μs", self.ambient)?;
-        writeln!(f, "--Other: {} μs", self.other + self.snapshots as i32)?;
+        writeln!(f, "--Snapshots: {} μs", self.snapshots)?;
+        writeln!(f, "--Other and sampling difference: {} μs", self.other)?;
         writeln!(f, "--Total: {} μs", self.total)?;
 
         Ok(())
@@ -148,19 +149,19 @@ impl ComputationTimeSums {
             ));
         }
 
-        let c = COMPUTATION_TIME_RATIO as f32 / num_steps as f32;
+        let sample_count = num_steps.div_ceil(COMPUTATION_TIME_RATIO) as u64;
+        let sampled = |v: u64| (v / sample_count) as u32;
+        let per_step = |v: u64| (v / num_steps as u64) as u32;
 
-        let apply = |v| (v as f32 * c) as u32;
-
-        let bonded = apply(self.bonded_sum);
-        let non_bonded_short_range = apply(self.non_bonded_short_range_sum);
-        let ewald_long_range = apply(self.ewald_long_range_sum);
-        let neighbor_all = (self.neighbor_all_sum / num_steps as u64) as u32;
-        let neighbor_rebuild = (self.neighbor_rebuild_sum / num_steps as u64) as u32;
-        let integration = apply(self.integration_sum);
-        let ambient = apply(self.ambient_sum);
-        let snapshots = apply(self.snapshot_sum);
-        let total = apply(self.total);
+        let bonded = sampled(self.bonded_sum);
+        let non_bonded_short_range = sampled(self.non_bonded_short_range_sum);
+        let ewald_long_range = per_step(self.ewald_long_range_sum);
+        let neighbor_all = per_step(self.neighbor_all_sum);
+        let neighbor_rebuild = per_step(self.neighbor_rebuild_sum);
+        let integration = sampled(self.integration_sum);
+        let ambient = sampled(self.ambient_sum);
+        let snapshots = per_step(self.snapshot_sum);
+        let total = per_step(self.total);
 
         let other = total as i32
             - (bonded
