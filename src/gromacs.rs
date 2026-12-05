@@ -8,7 +8,11 @@ use std::{
 
 use bio_files::gromacs::forcefield::{ForceField, TopologyConfig, WaterModel as GmxWater};
 
-use crate::{ForceFieldFamily, MolDynamics, ParamError, params::FfParamSet, solvent::WaterModel};
+use crate::{
+    ForceFieldFamily, MolDynamics, ParamError,
+    params::{FfParamSet, charmm::cmap::CmapGrid},
+    solvent::WaterModel,
+};
 
 /// Water/ion values and conventions shared with native dynamics, converted to
 /// the nm and kJ/mol units expected by Bio Files' GROMACS writer.
@@ -25,7 +29,9 @@ pub fn topology_config(set: &FfParamSet, water: Option<&WaterModel>) -> Topology
             ForceFieldFamily::Charmm36 => ForceField::Charmm36,
             ForceFieldFamily::Opls | ForceFieldFamily::OplsNucleic => ForceField::Opls,
             ForceFieldFamily::Custom => ForceField::Amber,
-            ForceFieldFamily::Gfnn => unreachable!("GFN-FF requires its native evaluator"),
+            ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative => {
+                unreachable!("GFN-FF requires its native evaluator")
+            }
         },
         // Conventions come from data, including caller-supplied classical force fields.
         defaults_override: Some((
@@ -92,8 +98,14 @@ pub fn make_topology(
     s.push_str("[ atomtypes ]\n");
     let mut type_map = HashMap::<String, Vec<String>>::new();
     let mut export_types = Vec::with_capacity(molecules.len());
-    let mut nucleotide_types = HashMap::new();
     let mut nbfix = set.nonbonded_rules.nbfix.clone();
+
+    // grompp allocates n² tables over atom types, so per-atom types exhaust memory on
+    // large proteins. Atoms share a type when everything a type controls matches: the
+    // FF label (NBFIX), mass, LJ, and CMAP roles (GROMACS matches grids by atom type).
+    let mut shared_types = HashMap::new();
+    let mut grids = Vec::new();
+
     for (mi, (_, mol, _)) in molecules.iter().enumerate() {
         let p = mol
             .explicit_params
@@ -103,26 +115,39 @@ pub fn make_topology(
             return Err(ParamError::new("Invalid explicit parameter lengths"));
         }
         nbfix.extend(p.nbfix.clone());
+
+        // (grid, position) for each CMAP the atom is in. Grids compare by value across molecules.
+        let mut cmap_roles = vec![Vec::new(); mol.atoms.len()];
+        for (ids, grid) in &p.cmaps {
+            let grid = &p.cmap_grids[*grid];
+            let gi = grids.iter().position(|g| *g == grid).unwrap_or_else(|| {
+                grids.push(grid);
+                grids.len() - 1
+            });
+            for (pos, i) in [ids[0], ids[1], ids[2], ids[3], ids[7]].into_iter().enumerate() {
+                cmap_roles[i].push((gi, pos));
+            }
+        }
+
         let mut names = Vec::with_capacity(mol.atoms.len());
         for (i, a) in mol.atoms.iter().enumerate() {
-            let mut t = format!("DYN_{mi}_{i}");
-
-            // GROMACS builds a square LJ type table. Reuse nucleotide types for long chains.
-            // CMAP entries still need per-atom types.
-            if set.family == ForceFieldFamily::OplsNucleic && p.cmaps.is_empty() {
-                let key = (
-                    a.force_field_type.as_deref(),
-                    p.masses[i].to_bits(),
-                    p.lj[i].0.to_bits(),
-                    p.lj[i].1.to_bits(),
-                );
-                if let Some(existing) = nucleotide_types.get(&key) {
-                    names.push(String::clone(existing));
-                    continue;
-                }
-                t = format!("DYN_NA_{}", nucleotide_types.len());
-                nucleotide_types.insert(key, t.clone());
+            let mut roles = std::mem::take(&mut cmap_roles[i]);
+            roles.sort_unstable();
+            let key = (
+                a.force_field_type.as_deref(),
+                p.masses[i].to_bits(),
+                p.lj[i].0.to_bits(),
+                p.lj[i].1.to_bits(),
+                roles,
+            );
+            if let Some(existing) = shared_types.get(&key) {
+                names.push(String::clone(existing));
+                continue;
             }
+
+            // Named after the first atom using it; LigParGen's cache relies on this.
+            let t = format!("DYN_{mi}_{i}");
+            shared_types.insert(key, t.clone());
 
             if let Some(original) = &a.force_field_type {
                 type_map
@@ -162,19 +187,26 @@ pub fn make_topology(
             }
         }
     }
-    // GROMACS CMAP uses five consecutive atoms. Each atom has a unique type,
-    // so residue-dependent maps can safely share the global cmaptypes section.
+    // GROMACS CMAP uses five consecutive atoms, and matches grids by their types.
+    // Types encode CMAP roles, so each type tuple is written once.
     let mut cmap_types = String::new();
+    let mut cmap_written = HashMap::<[&str; 5], &CmapGrid>::new();
     let mut blocks = String::new();
     for (mi, (name, mol, _)) in molecules.iter().enumerate() {
         let p = mol.explicit_params.as_ref().unwrap();
         writeln!(blocks, "\n[ moleculetype ]\n{name} 0\n[ atoms ]").unwrap();
         for (i, a) in mol.atoms.iter().enumerate() {
             let atom_type = &export_types[mi][i];
+
+            // grompp's `constraints = h-bonds` finds hydrogens by a leading 'H' in the name.
+            let atom_name = match &a.type_in_res {
+                Some(t) if !a.hetero => t.to_string(),
+                _ => format!("{}{}", a.element.to_letter(), i + 1),
+            };
+
             writeln!(
                 blocks,
-                "{} {atom_type} 1 {name} A{} {} {:.12} {:.8}",
-                i + 1,
+                "{} {atom_type} 1 {name} {atom_name} {} {:.12} {:.8}",
                 i + 1,
                 i + 1,
                 a.partial_charge
@@ -302,10 +334,23 @@ pub fn make_topology(
             let five = [ids[0], ids[1], ids[2], ids[3], ids[7]];
             for i in five {
                 write!(blocks, "{} ", i + 1).unwrap();
-                write!(cmap_types, "DYN_{mi}_{i} ").unwrap();
             }
             blocks.push_str("1\n");
+
             let grid = &p.cmap_grids[*grid];
+            let types = five.map(|i| export_types[mi][i].as_str());
+            if let Some(existing) = cmap_written.insert(types, grid) {
+                if existing != grid {
+                    return Err(ParamError::new(
+                        "Two CMAP grids map to the same GROMACS atom types",
+                    ));
+                }
+                continue;
+            }
+
+            for t in types {
+                write!(cmap_types, "{t} ").unwrap();
+            }
             writeln!(cmap_types, "1 {} {} \\", grid.size(), grid.size()).unwrap();
             for row in grid.energies().chunks(grid.size()) {
                 for value in row {

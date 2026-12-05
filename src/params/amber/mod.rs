@@ -9,14 +9,14 @@ pub mod typing;
 use std::{collections::HashMap, io, path::PathBuf};
 
 use bio_files::{
-    AtomGeneric, BondGeneric, ChainGeneric, LipidStandard, MmCif, ResidueEnd, ResidueGeneric,
-    ResidueType, create_bonds,
+    AtomGeneric, BondGeneric, BondType, ChainGeneric, LipidStandard, MmCif, ResidueEnd,
+    ResidueGeneric, ResidueType, create_bonds,
     md_params::{
         ChargeParams, ChargeParamsProtein, ForceFieldParams, NucleotideTemplate,
         load_amino_charges, parse_lib_lipid, parse_lib_nucleic_acid, parse_lib_peptide,
     },
 };
-use na_seq::{AminoAcid, AminoAcidGeneral, AminoAcidProtenationVariant, AtomTypeInRes};
+use na_seq::{AminoAcid, AminoAcidGeneral, AminoAcidProtenationVariant, AtomTypeInRes, Element};
 
 use crate::{Dihedral, ParamError, merge_params, populate_hydrogens_dihedrals};
 
@@ -244,8 +244,41 @@ pub fn populate_peptide_ff_and_q(
             continue;
         };
 
+        let standard = AminoAcidGeneral::Standard(*aa);
+        let aa_gen = if *aa == AminoAcid::His {
+            use AminoAcidProtenationVariant::{Hid, Hie, Hip};
+
+            let has_h = |name: &str| {
+                res.atom_sns.iter().filter_map(|sn| index_map.get(sn)).any(
+                    |&i| matches!(&atoms[i].type_in_res, Some(AtomTypeInRes::H(h)) if h == name),
+                )
+            };
+            let variant = match (has_h("HD1"), has_h("HE2")) {
+                (true, true) => Hip,
+                (false, true) => Hie,
+                _ => Hid,
+            };
+            AminoAcidGeneral::Variant(variant)
+        } else {
+            standard
+        };
+        let charge_map = match res.end {
+            ResidueEnd::Internal => &ff_type_charge.internal,
+            ResidueEnd::NTerminus => &ff_type_charge.n_terminus,
+            ResidueEnd::CTerminus => &ff_type_charge.c_terminus,
+            ResidueEnd::Hetero => {
+                return Err(ParamError::new("Amino acid has a hetero residue end"));
+            }
+        };
+        let charges = charge_map
+            .get(&aa_gen)
+            .or_else(|| charge_map.get(&standard))
+            .ok_or_else(|| {
+                ParamError::new(&format!("Unable to find Amber mapping for {aa_gen:?}"))
+            })?;
+
         for sn in &res.atom_sns {
-            let atom = match atoms.get_mut(index_map[sn]) {
+            let atom = match index_map.get(sn).and_then(|&i| atoms.get_mut(i)) {
                 Some(a) => a,
                 None => {
                     return Err(ParamError::new(&format!(
@@ -262,32 +295,6 @@ pub fn populate_peptide_ff_and_q(
                 return Err(ParamError::new(&format!(
                     "MD failure: Missing type in residue for atom: {atom}"
                 )));
-            };
-
-            // todo: Eventually, determine how to load non-standard AA variants from files; set up your
-            // todo state to use those labels. They are available in the params.
-            let aa_gen = AminoAcidGeneral::Standard(*aa);
-
-            let charge_map = match res.end {
-                ResidueEnd::Internal => &ff_type_charge.internal,
-                ResidueEnd::NTerminus => &ff_type_charge.n_terminus,
-                ResidueEnd::CTerminus => &ff_type_charge.c_terminus,
-                ResidueEnd::Hetero => {
-                    return Err(ParamError::new(&format!(
-                        "Error: Encountered hetero atom when parsing amino acid FF types: {atom}"
-                    )));
-                }
-            };
-
-            let charges = match charge_map.get(&aa_gen) {
-                Some(c) => c,
-                // A specific workaround to plain "HIS" being absent from amino19.lib (2025.
-                // Choose one of "HID", "HIE", "HIP arbitrarily.
-                // todo: Re-evaluate this, e.g. which one of the three to load.
-                None if aa_gen == AminoAcidGeneral::Standard(AminoAcid::His) => charge_map
-                    .get(&AminoAcidGeneral::Variant(AminoAcidProtenationVariant::Hid))
-                    .ok_or_else(|| ParamError::new("Unable to find AA mapping"))?,
-                None => return Err(ParamError::new("Unable to find AA mapping")),
             };
 
             let mut found = false;
@@ -312,31 +319,6 @@ pub fn populate_peptide_ff_and_q(
                     // todo: This is a workaround for having trouble with H types. LIkely
                     // todo when we create them. For now, this meets the intent.
                     AtomTypeInRes::H(_) => {
-                        // todo: This is a workaround for the above; try other HIS variants.
-                        if aa_gen == AminoAcidGeneral::Standard(AminoAcid::His) {
-                            let charges = charge_map
-                                .get(&AminoAcidGeneral::Variant(AminoAcidProtenationVariant::Hie))
-                                .ok_or_else(|| {
-                                    ParamError::new("Unable to find AA mapping for HIE")
-                                })?;
-
-                            // todo: You may need HIP too, even with this workaround.
-                            // todo: DRY
-
-                            for charge in charges {
-                                if charge.type_in_res == *type_in_res {
-                                    atom.force_field_type = Some(charge.ff_type.clone());
-                                    atom.partial_charge = Some(charge.charge);
-
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if found {
-                                continue;
-                            }
-                        }
-
                         // The amber template doesn't have HH23; only 2 Hs on that. I believe
                         // this may be an omission.
                         if aa_gen == AminoAcidGeneral::Standard(AminoAcid::Arg)
@@ -390,8 +372,86 @@ pub fn populate_peptide_ff_and_q(
     Ok(())
 }
 
-/// Combines several functions that should be run after loading protein files from PDB. Add hydrogens,
-/// load force field parameters and partial charge, and add bonds.
+/// Add missing carboxylate oxygens to the observed C termini.
+pub fn complete_c_termini(
+    atoms: &mut Vec<AtomGeneric>,
+    residues: &mut [ResidueGeneric],
+    chains: &mut [ChainGeneric],
+) -> Result<Vec<BondGeneric>, ParamError> {
+    use AtomTypeInRes::{C, CA, O, OXT};
+
+    const CARBOXYLATE_CO_LEN: f64 = 1.25; // angstroms
+    let by_sn: HashMap<_, _> = atoms.iter().map(|a| (a.serial_number, a)).collect();
+    let mut additions = Vec::new();
+
+    for (i, res) in residues.iter().enumerate() {
+        if res.end != ResidueEnd::CTerminus || !matches!(res.res_type, ResidueType::AminoAcid(_)) {
+            continue;
+        }
+
+        let members: Vec<_> = res.atom_sns.iter().filter_map(|sn| by_sn.get(sn)).collect();
+        let find = |name| {
+            members
+                .iter()
+                .find(|a| a.type_in_res.as_ref() == Some(&name))
+        };
+        if find(OXT).is_some()
+            || members.iter().any(|a| {
+                matches!(&a.type_in_res, Some(AtomTypeInRes::Hetero(name)) if matches!(name.as_str(), "O2" | "OT2"))
+            })
+        {
+            continue;
+        }
+
+        let (Some(c), Some(ca), Some(o)) = (find(C), find(CA), find(O)) else {
+            continue;
+        };
+
+        let c_to_ca = ca.posit - c.posit;
+        let c_to_o = o.posit - c.posit;
+        let normal_len = c_to_ca.cross(c_to_o).magnitude();
+        if !normal_len.is_finite() || normal_len < 1e-6 {
+            continue;
+        }
+
+        // Place OXT in the CA-C-O plane, opposite the other two bonds.
+        let direction = -(c_to_ca.to_normalized() + c_to_o.to_normalized()).to_normalized();
+        let posit = c.posit + direction * CARBOXYLATE_CO_LEN;
+        additions.push((i, c.serial_number, posit));
+    }
+
+    let mut sn = by_sn.keys().copied().max().unwrap_or_default();
+    if additions.len() > (u32::MAX - sn) as usize {
+        return Err(ParamError::new("No atom serial numbers available for OXT"));
+    }
+
+    let mut bonds = Vec::with_capacity(additions.len());
+    for (i, carbon_sn, posit) in additions {
+        sn += 1;
+        atoms.push(AtomGeneric {
+            serial_number: sn,
+            element: Element::Oxygen,
+            type_in_res: Some(OXT),
+            posit,
+            ..Default::default()
+        });
+        residues[i].atom_sns.push(sn);
+
+        if let Some(chain) = chains.iter_mut().find(|c| c.atom_sns.contains(&carbon_sn)) {
+            chain.atom_sns.push(sn);
+        }
+
+        bonds.push(BondGeneric {
+            atom_0_sn: carbon_sn,
+            atom_1_sn: sn,
+            bond_type: BondType::Single,
+        });
+    }
+
+    Ok(bonds)
+}
+
+/// Complete peptide termini, add hydrogens and bonds, and assign Amber types and charges.
 pub fn prepare_peptide(
     atoms: &mut Vec<AtomGeneric>,
     bonds: &mut Vec<BondGeneric>,
@@ -402,18 +462,23 @@ pub fn prepare_peptide(
 ) -> Result<Vec<Dihedral>, ParamError> {
     let initial_atom_count = atoms.len();
     let dihedrals = populate_hydrogens_dihedrals(atoms, residues, chains, ff_map, ph)?;
-    populate_peptide_ff_and_q(atoms, residues, ff_map)?;
+    let hydrogenated_atom_count = atoms.len();
+    let terminal_bonds = complete_c_termini(atoms, residues, chains)?;
 
+    // The new oxygens have explicit bonds; do not infer extra bonds from their positions.
+    let hydrogenated_atoms = &atoms[..hydrogenated_atom_count];
     if bonds.is_empty() {
-        *bonds = create_bonds(atoms);
-    } else if atoms.len() > initial_atom_count {
+        *bonds = create_bonds(hydrogenated_atoms);
+    } else if hydrogenated_atom_count > initial_atom_count {
         let first_added_sn = atoms[initial_atom_count].serial_number;
         bonds.extend(
-            create_bonds(atoms).into_iter().filter(|bond| {
+            create_bonds(hydrogenated_atoms).into_iter().filter(|bond| {
                 bond.atom_0_sn >= first_added_sn || bond.atom_1_sn >= first_added_sn
             }),
         );
     }
+    bonds.extend(terminal_bonds);
+    populate_peptide_ff_and_q(atoms, residues, ff_map)?;
 
     Ok(dihedrals)
 }

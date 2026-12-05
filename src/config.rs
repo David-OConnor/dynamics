@@ -167,7 +167,7 @@ impl MdConfig {
             | ForceFieldFamily::Opls
             | ForceFieldFamily::OplsNucleic
             | ForceFieldFamily::Custom => (),
-            ForceFieldFamily::Gfnn => {
+            ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative => {
                 result.solvent = Solvent::None;
                 result.barostat_cfg = None;
                 result.hydrogen_constraint = HydrogenConstraint::Flexible;

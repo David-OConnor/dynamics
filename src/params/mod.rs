@@ -63,6 +63,15 @@ pub enum ForceFieldFamily {
     Custom,
     /// OPLS-AA/RESP DNA and RNA (Golovin and Polyakov). Uses Lorentz-Berthelot LJ mixing.
     OplsNucleic,
+    /// GFN-FF in-process, through `axtb-gfnff`; no xTB install. Gas phase only.
+    GfnffNative,
+}
+
+impl ForceFieldFamily {
+    /// GFN-FF through xTB, or native.
+    pub fn is_gfnff(self) -> bool {
+        matches!(self, Self::Gfnn | Self::GfnffNative)
+    }
 }
 
 /// 1-4 scale factors for each molecule type.
@@ -123,7 +132,8 @@ impl Default for FfParamSet {
 }
 
 impl FfParamSet {
-    /// Classical families load embedded tables; GFN-FF uses an installed xTB executable.
+    /// Classical families load embedded tables; GFN-FF uses an installed xTB executable, or
+    /// `axtb-gfnff` for `GfnffNative`.
     pub fn from_family(family: ForceFieldFamily) -> io::Result<Self> {
         match family {
             ForceFieldFamily::Amber => Self::new_amber(),
@@ -131,6 +141,7 @@ impl FfParamSet {
             ForceFieldFamily::Opls => Self::new_opls(),
             ForceFieldFamily::OplsNucleic => Self::new_opls_nucleic(),
             ForceFieldFamily::Gfnn => Ok(Self::new_gfnff()),
+            ForceFieldFamily::GfnffNative => Ok(Self::new_gfnff_native()),
             ForceFieldFamily::Custom => Err(io::Error::other(
                 "Custom force fields require a backend, nonbonded rules and water model",
             )),
@@ -152,6 +163,18 @@ impl FfParamSet {
         }
     }
 
+    pub fn new_gfnff_native() -> Self {
+        Self {
+            family: ForceFieldFamily::GfnffNative,
+            backend: Box::new(gfnff::GfnffSet {
+                engine: gfnff::GfnffEngine::Native,
+                ..Default::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Either GFN-FF engine's settings.
     pub fn gfnff(&self) -> Option<&gfnff::GfnffSet> {
         (&*self.backend as &dyn Any).downcast_ref()
     }

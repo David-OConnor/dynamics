@@ -1,9 +1,11 @@
-//! GFN-FF through xTB, with a private working directory and retained topology.
+//! GFN-FF through xTB, with a private working directory and retained topology; or in-process
+//! through `axtb-gfnff` ([`GfnffEngine::Native`]).
 //!
-//! Requires [xTB](https://doi.org/10.1002/wcms.1493) to be installed. [xtB release binaries](https://github.com/grimme-lab/xtb/releases)
+//! The xTB engines require [xTB](https://doi.org/10.1002/wcms.1493) to be installed. [xtB release binaries](https://github.com/grimme-lab/xtb/releases)
 //! Dynamics integrates; libxtb supplies forces, with an executable fallback.
 
 mod libxtb;
+mod native;
 mod topology_cache;
 
 use std::{
@@ -38,6 +40,8 @@ pub enum GfnffEngine {
     Auto,
     Library,
     Executable,
+    /// `axtb-gfnff`, in-process. No xTB, and no ALPB solvation.
+    Native,
 }
 
 /// Terms evaluated by xTB; LJ mixing and Amber PME do not apply.
@@ -118,6 +122,12 @@ impl Default for GfnffSet {
 impl GfnffSet {
     fn validated_alpb_solvent(&self) -> Result<Option<&str>, ParamError> {
         let solvent = self.alpb_solvent.as_deref().map(str::trim);
+        if self.engine == GfnffEngine::Native && solvent.is_some() {
+            return Err(ParamError::new(
+                "Native GFN-FF has no implicit solvent. Use GFN-FF through xTB for ALPB.",
+            ));
+        }
+
         if solvent.is_some_and(|s| {
             s.is_empty()
                 || s.starts_with('-')
@@ -152,6 +162,12 @@ impl GfnffSet {
             Some(p) => p.iter().map(|p| (*p).into()).collect(),
             None => molecule.atoms.iter().map(|a| a.posit.into()).collect(),
         };
+
+        if self.engine == GfnffEngine::Native {
+            self.validated_alpb_solvent()?;
+            return native::NativePotential::new(&elements, charge)?.evaluate(&positions);
+        }
+
         let mut evaluator = XtbPotential::new(self, elements, charge)?;
 
         evaluator.evaluate(&positions)
@@ -220,7 +236,11 @@ impl GfnffSet {
 
 impl ForceFieldBackend for GfnffSet {
     fn name(&self) -> &str {
-        "GFN-FF (xTB)"
+        if self.engine == GfnffEngine::Native {
+            "GFN-FF (native)"
+        } else {
+            "GFN-FF (xTB)"
+        }
     }
 
     fn system_potential(&self) -> Option<&dyn SystemPotentialBackend> {
@@ -285,6 +305,11 @@ impl SystemPotentialBackend for GfnffSet {
     ) -> Result<Box<dyn SystemPotential>, ParamError> {
         let charge = self.charge()?;
         let elements: Vec<_> = atoms.iter().map(|a| a.element).collect();
+
+        if self.engine == GfnffEngine::Native {
+            self.validated_alpb_solvent()?;
+            return Ok(Box::new(native::NativePotential::new(&elements, charge)?));
+        }
 
         if self.engine != GfnffEngine::Executable {
             match libxtb::LibXtbPotential::new(self, elements.clone(), charge) {

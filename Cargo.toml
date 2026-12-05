@@ -59,6 +59,9 @@ itertools = "0.15.0" # For combinations when matching angles.
 
 rayon = "1.12.0"  # Parallel execution on CPU using thread pools.
 
+# GFN-FF in-process, for `ForceFieldFamily::GfnffNative`. No xTB install needed.
+axtb-gfnff = "0.2"
+
 #bincode = { version = "2.0.1", optional = true }
 bincode = "2.0.1"
 
