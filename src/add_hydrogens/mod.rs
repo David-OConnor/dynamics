@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 
-use bio_files::{AtomGeneric, ChainGeneric, ResidueGeneric};
-use na_seq::{AminoAcid, AminoAcidGeneral, AminoAcidProtenationVariant, AtomTypeInRes};
+use bio_files::{AtomGeneric, ChainGeneric, ResidueEnd, ResidueGeneric, ResidueType};
+use na_seq::{AminoAcid, AminoAcidGeneral, AminoAcidProtenationVariant, AtomTypeInRes, Element};
 
 use crate::{
     ParamError,
@@ -271,7 +271,7 @@ pub(crate) fn h_type_in_res_sidechain(
     // so these individual overrides may be the easiest approach.
     // todo: See teh pattern here? Put in a mechanism to add the 2 prefix.
     match aa {
-        AminoAcid::Thr => {
+        AminoAcid::Thr | AminoAcid::Val => {
             if *parent_tir == AtomTypeInRes::CG2 {
                 // HG21, 22, 23
                 let digit = h_num_this_parent + 21;
@@ -388,12 +388,112 @@ pub(crate) fn h_type_in_res_sidechain(
     Ok(Some(result))
 }
 
-/// Adds hydrogens to a molecule, and populdates residue dihedral angles.
-/// This is useful in particular for mmCIF files from RCSB PDB, as they don't have these.
-/// Uses Amber (or similar)-provided parameters as a guide.
-///
-/// Returns dihedrals.
-/// todo: This needs to add bonds too!
+/// Find the heavy atom bonded to a hydrogen within its residue.
+fn hydrogen_parent<'a>(h: &AtomGeneric, atoms: &[&'a AtomGeneric]) -> Option<&'a AtomGeneric> {
+    atoms
+        .iter()
+        .copied()
+        .filter(|a| a.element != Element::Hydrogen)
+        .filter_map(|a| {
+            let max_distance = if a.element == Element::Sulfur {
+                1.55
+            } else {
+                1.28
+            };
+            let distance = (h.posit - a.posit).magnitude();
+
+            (distance <= max_distance).then_some((a, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(a, _)| a)
+}
+
+fn retain_missing_hydrogens(
+    atoms: &[&AtomGeneric],
+    hydrogens: &mut Vec<AtomGeneric>,
+    aa: AminoAcid,
+) {
+    let existing: Vec<_> = atoms
+        .iter()
+        .copied()
+        .filter(|a| a.element == Element::Hydrogen)
+        .collect();
+
+    if existing.is_empty() || hydrogens.is_empty() {
+        return;
+    }
+
+    let parents: Vec<_> = hydrogens
+        .iter()
+        .map(|h| hydrogen_parent(h, atoms))
+        .collect();
+    let mut present = vec![false; hydrogens.len()];
+    let mut unmatched_parents = Vec::new();
+
+    let protonation_group = |parent: &AtomGeneric| {
+        use AtomTypeInRes::{ND1, NE2, OD1, OD2, OE1, OE2};
+
+        matches!(
+            (aa, parent.type_in_res.as_ref()),
+            (AminoAcid::His, Some(ND1 | NE2))
+                | (AminoAcid::Asp, Some(OD1 | OD2))
+                | (AminoAcid::Glu, Some(OE1 | OE2))
+        )
+    };
+
+    for h in existing {
+        let parent = hydrogen_parent(h, atoms);
+
+        // An explicit proton determines the state of these groups, including either His tautomer.
+        if parent.is_some_and(protonation_group) {
+            for (i, candidate_parent) in parents.iter().enumerate() {
+                present[i] |= candidate_parent.is_some_and(protonation_group);
+            }
+        }
+
+        if let Some(i) = hydrogens.iter().enumerate().find_map(|(i, candidate)| {
+            let compatible_parent = match (parent, parents[i]) {
+                (Some(actual), Some(expected)) => actual.serial_number == expected.serial_number,
+                _ => true,
+            };
+
+            (!present[i]
+                && compatible_parent
+                && h.type_in_res.is_some()
+                && h.type_in_res == candidate.type_in_res)
+                .then_some(i)
+        }) {
+            present[i] = true;
+        } else if let Some(parent) = parent {
+            unmatched_parents.push((h, parent.serial_number));
+        }
+    }
+
+    // Alternate naming conventions can describe the same site. Match these one-to-one by parent
+    // and position after reserving the named sites.
+    for (h, parent_sn) in unmatched_parents {
+        if let Some((i, _)) = hydrogens
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                !present[*i] && parents[*i].is_some_and(|p| p.serial_number == parent_sn)
+            })
+            .min_by(|(_, a), (_, b)| {
+                (h.posit - a.posit)
+                    .magnitude()
+                    .total_cmp(&(h.posit - b.posit).magnitude())
+            })
+        {
+            present[i] = true;
+        }
+    }
+
+    let mut present = present.into_iter();
+    hydrogens.retain(|_| present.next() == Some(false));
+}
+
+/// Fill missing hydrogen sites and calculate residue dihedrals using the force-field templates.
+/// Existing hydrogen coordinates are retained.
 pub fn populate_hydrogens_dihedrals(
     atoms: &mut Vec<AtomGeneric>,
     residues: &mut [ResidueGeneric],
@@ -401,102 +501,105 @@ pub fn populate_hydrogens_dihedrals(
     ff_map: &ProtFfChargeMapSet,
     ph: f32,
 ) -> Result<Vec<Dihedral>, ParamError> {
-    // todo: Move this fn to this module? Split this and its diehdral component, or not?
+    init_local_bond_vecs();
 
-    // Sets up write-once static muts.
-    init_local_bond_vecs(); // This is a bit hacky, and only needs to be run once.
+    let atoms_by_sn: HashMap<_, _> = atoms.iter().map(|a| (a.serial_number, a)).collect();
+    let chains_by_sn: HashMap<_, _> = chains
+        .iter()
+        .enumerate()
+        .flat_map(|(i, chain)| chain.atom_sns.iter().map(move |&sn| (sn, i)))
+        .collect();
+    let chain_of = |res: &ResidueGeneric| {
+        res.atom_sns
+            .iter()
+            .find_map(|sn| chains_by_sn.get(sn).copied())
+    };
 
-    let mut index_map = HashMap::new();
-    for (i, atom) in atoms.iter().enumerate() {
-        index_map.insert(atom.serial_number, i);
-    }
-
+    // Keep the existing hydrogenation policy for non-protein components.
+    let add_hetero_hydrogens = atoms
+        .iter()
+        .filter(|a| a.element == Element::Hydrogen)
+        .take(10)
+        .count()
+        < 10;
+    let digit_map = make_h_digit_map(&ff_map.internal, ph);
     let mut dihedrals = Vec::with_capacity(residues.len());
-
+    let mut additions = Vec::new();
+    let mut previous_chain = None;
     let mut prev_cp_ca = None;
 
-    let res_len = residues.len();
-
-    // todo: The Clone avoids a double-borrow error below. Come back to /avoid if possible.
-    let res_clone = residues.to_owned();
-
-    // todo: Handle the N and C term A/R.
-    let digit_map = make_h_digit_map(&ff_map.internal, ph);
-
-    // Increment H serial number, starting with the final atom present prior to adding H + 1)
-    let mut highest_sn = 0;
-    for atom in atoms.iter() {
-        if atom.serial_number > highest_sn {
-            highest_sn = atom.serial_number;
+    for (res_i, res) in residues.iter().enumerate() {
+        let chain_i = chain_of(res);
+        if chain_i != previous_chain || res.end == ResidueEnd::NTerminus {
+            prev_cp_ca = None;
         }
-    }
-    let mut next_sn = highest_sn + 1;
+        previous_chain = chain_i;
 
-    for (res_i, res) in residues.iter_mut().enumerate() {
-        let mut n_next_pos = None;
-        // todo: Messy DRY from the aa_data_from_coords fn.
-        if res_i < res_len - 1 {
-            let res_next = &res_clone[res_i + 1];
-
-            let n_next = res_next.atom_sns.iter().find(|i| {
-                if let Some(&idx) = index_map.get(*i) {
-                    matches!(&atoms[idx].type_in_res, Some(tir) if *tir == AtomTypeInRes::N)
-                } else {
-                    false
-                }
-            });
-
-            if let Some(n_next) = n_next {
-                if let Some(&idx) = index_map.get(n_next) {
-                    n_next_pos = Some(atoms[idx].posit);
-                }
-            }
-        }
-
-        // filter_map skips any serial numbers not yet in index_map (e.g. H atoms
-        // pushed by a previous call that haven't been re-indexed, or atoms absent
-        // from the atoms list due to alternate conformations / filtering upstream).
-        let atoms_this_res: Vec<&_> = res
+        let atoms_this_res: Vec<_> = res
             .atom_sns
             .iter()
-            .filter_map(|i| index_map.get(i).map(|&idx| &atoms[idx]))
+            .filter_map(|sn| atoms_by_sn.get(sn).copied())
             .collect();
 
-        // todo: Handle the N term and C term cases; pass those params in.
-        let (dihedral, h_added_this_res, this_cp_ca) = aa_data_from_coords(
+        if !matches!(res.res_type, ResidueType::AminoAcid(_))
+            && (!add_hetero_hydrogens
+                || atoms_this_res
+                    .iter()
+                    .any(|a| a.element == Element::Hydrogen))
+        {
+            prev_cp_ca = None;
+            dihedrals.push(Dihedral::default());
+            continue;
+        }
+
+        let next_n = residues
+            .get(res_i + 1)
+            .filter(|next| {
+                chain_of(next) == chain_i && matches!(next.res_type, ResidueType::AminoAcid(_))
+            })
+            .and_then(|next| {
+                next.atom_sns
+                    .iter()
+                    .filter_map(|sn| atoms_by_sn.get(sn))
+                    .find(|a| a.type_in_res == Some(AtomTypeInRes::N))
+                    .map(|a| a.posit)
+            });
+
+        let (dihedral, mut hydrogens, this_cp_ca) = aa_data_from_coords(
             &atoms_this_res,
-            &res_clone,
+            residues,
             &res.res_type,
             prev_cp_ca,
-            n_next_pos,
+            next_n,
             &digit_map,
         )?;
 
-        // Get the first atom's chain; probably OK for assigning a chain to H.
-        let mut chain_i = 0;
-        if !atoms_this_res.is_empty() {
-            for (i, chain) in chains.iter().enumerate() {
-                if chain.atom_sns.contains(&atoms_this_res[0].serial_number) {
-                    chain_i = i;
-                    break;
-                }
-            }
+        if let ResidueType::AminoAcid(aa) = res.res_type {
+            retain_missing_hydrogens(&atoms_this_res, &mut hydrogens, aa);
         }
 
-        for mut h in h_added_this_res {
-            h.serial_number = next_sn;
-            atoms.push(h);
-            index_map.insert(next_sn, atoms.len() - 1); // keep map in sync
-
-            res.atom_sns.push(next_sn);
-            chains[chain_i].atom_sns.push(next_sn);
-
-            next_sn += 1;
-        }
-
+        additions.extend(hydrogens.into_iter().map(|h| (res_i, chain_i, h)));
         prev_cp_ca = this_cp_ca;
-        // res.dihedral = Some(dihedral);
         dihedrals.push(dihedral);
+    }
+
+    // Commit atoms and memberships together after generation succeeds.
+    let mut sn = atoms_by_sn.keys().copied().max().unwrap_or_default();
+    if additions.len() > (u32::MAX - sn) as usize {
+        return Err(ParamError::new(
+            "No atom serial numbers available for hydrogens",
+        ));
+    }
+
+    for (res_i, chain_i, mut h) in additions {
+        sn += 1;
+        h.serial_number = sn;
+        atoms.push(h);
+        residues[res_i].atom_sns.push(sn);
+
+        if let Some(i) = chain_i {
+            chains[i].atom_sns.push(sn);
+        }
     }
 
     Ok(dihedrals)

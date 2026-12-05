@@ -337,6 +337,11 @@ fn find_third_bond_vec(
 /// As an arbitrary convention, we'll make the first vector the one to the next atom
 /// in the chain, and the second to the previous. The third is for C'oxygen, or Cα side chain.
 pub fn init_local_bond_vecs() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(set_local_bond_vecs);
+}
+
+fn set_local_bond_vecs() {
     // Calculate (arbitrary) vectors normal to the anchor vectors for each atom.
     // Find the second bond vector by rotating the first around this by the angle
     // between the two.

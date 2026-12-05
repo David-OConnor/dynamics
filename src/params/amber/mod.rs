@@ -16,7 +16,7 @@ use bio_files::{
         load_amino_charges, parse_lib_lipid, parse_lib_nucleic_acid, parse_lib_peptide,
     },
 };
-use na_seq::{AminoAcid, AminoAcidGeneral, AminoAcidProtenationVariant, AtomTypeInRes, Element};
+use na_seq::{AminoAcid, AminoAcidGeneral, AminoAcidProtenationVariant, AtomTypeInRes};
 
 use crate::{Dihedral, ParamError, merge_params, populate_hydrogens_dihedrals};
 
@@ -333,7 +333,7 @@ pub fn populate_peptide_ff_and_q(
                                 }
                             }
                             if found {
-                                break;
+                                continue;
                             }
                         }
 
@@ -400,21 +400,19 @@ pub fn prepare_peptide(
     ff_map: &ProtFfChargeMapSet,
     ph: f32, // todo: Implement.
 ) -> Result<Vec<Dihedral>, ParamError> {
-    let mut dihedrals = Vec::new();
-
-    let h_count = atoms
-        .iter()
-        .filter(|a| a.element == Element::Hydrogen)
-        .count();
-    if h_count < 10 {
-        dihedrals = populate_hydrogens_dihedrals(atoms, residues, chains, ff_map, ph)?;
-    }
-
-    // todo: Similar checks for empty etc.
+    let initial_atom_count = atoms.len();
+    let dihedrals = populate_hydrogens_dihedrals(atoms, residues, chains, ff_map, ph)?;
     populate_peptide_ff_and_q(atoms, residues, ff_map)?;
 
     if bonds.is_empty() {
         *bonds = create_bonds(atoms);
+    } else if atoms.len() > initial_atom_count {
+        let first_added_sn = atoms[initial_atom_count].serial_number;
+        bonds.extend(
+            create_bonds(atoms).into_iter().filter(|bond| {
+                bond.atom_0_sn >= first_added_sn || bond.atom_1_sn >= first_added_sn
+            }),
+        );
     }
 
     Ok(dihedrals)
@@ -426,27 +424,15 @@ pub fn prepare_peptide_mmcif(
     ff_map: &ProtFfChargeMapSet,
     ph: f32, // todo: Implement.
 ) -> Result<(Vec<BondGeneric>, Vec<Dihedral>), ParamError> {
-    let mut dihedrals = Vec::new();
-
-    let h_count = mol
-        .atoms
-        .iter()
-        .filter(|a| a.element == Element::Hydrogen)
-        .count();
-    if h_count < 10 {
-        dihedrals = populate_hydrogens_dihedrals(
-            &mut mol.atoms,
-            &mut mol.residues,
-            &mut mol.chains,
-            ff_map,
-            ph,
-        )?;
-    }
-
-    // todo: Similar checks for empty etc.
-    populate_peptide_ff_and_q(&mut mol.atoms, &mol.residues, ff_map)?;
-
-    let bonds = create_bonds(&mol.atoms);
+    let mut bonds = Vec::new();
+    let dihedrals = prepare_peptide(
+        &mut mol.atoms,
+        &mut bonds,
+        &mut mol.residues,
+        &mut mol.chains,
+        ff_map,
+        ph,
+    )?;
 
     Ok((bonds, dihedrals))
 }
