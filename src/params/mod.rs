@@ -23,6 +23,7 @@ pub mod gfnff;
 pub mod opls;
 mod parameterize;
 pub mod potential;
+pub mod surff;
 mod table;
 
 pub use explicit::ExplicitParams;
@@ -57,20 +58,82 @@ pub enum ForceFieldFamily {
     Opls,
     /// GFN-FF through xTB; owns the complete system potential.
     Gfnn,
-    // todo: Put this in when ready
-    // OrcaSurff,
     /// A caller-supplied classical force field. Construct its set with `FfParamSet::custom`.
     Custom,
     /// OPLS-AA/RESP DNA and RNA (Golovin and Polyakov). Uses Lorentz-Berthelot LJ mixing.
     OplsNucleic,
     /// GFN-FF in-process, through `axtb-gfnff`; no xTB install. Gas phase only.
     GfnffNative,
+    /// GFN2-xTB through xTB: semiempirical tight binding. Owns the complete system potential.
+    Gfn2,
+    /// GFN2-xTB in-process, through `axtb`; no xTB install.
+    Gfn2Native,
+    /// g-xTB through g-xTB's xtb build. Gas phase only.
+    Gxtb,
+    /// g-xTB in-process, through `axtb-gxtb`; no g-xTB install. ALPB adds GFN2-xTB's solvation.
+    GxtbNative,
+    /// SURFF, ORCA 7's universal force field. ORCA builds and evaluates it, and runs its MD; this
+    /// crate's integrator can't. Any element. See `surff::SurffSet`.
+    OrcaSurff,
 }
 
 impl ForceFieldFamily {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Amber => "Amber",
+            Self::Charmm36 => "CHARMM36m",
+            Self::Opls => "OPLS",
+            Self::OplsNucleic => "OPLS-AA/RESP (DNA/RNA)",
+            Self::Gfnn => "GFN-FF (xTB)",
+            Self::GfnffNative => "GFN-FF (native)",
+            Self::Gfn2 => "GFN2-xTB (xTB)",
+            Self::Gfn2Native => "GFN2-xTB (native)",
+            Self::Gxtb => "g-xTB (g-xTB)",
+            Self::GxtbNative => "g-xTB (native)",
+            Self::OrcaSurff => "SURFF (ORCA)",
+            Self::Custom => "Custom",
+        }
+    }
+
     /// GFN-FF through xTB, or native.
     pub fn is_gfnff(self) -> bool {
         matches!(self, Self::Gfnn | Self::GfnffNative)
+    }
+
+    /// The xTB-family method of a whole-system potential: GFN-FF, GFN2-xTB or g-xTB.
+    pub fn xtb_method(self) -> Option<gfnff::XtbMethod> {
+        use gfnff::XtbMethod;
+
+        match self {
+            Self::Gfnn | Self::GfnffNative => Some(XtbMethod::Gfnff),
+            Self::Gfn2 | Self::Gfn2Native => Some(XtbMethod::Gfn2),
+            Self::Gxtb | Self::GxtbNative => Some(XtbMethod::Gxtb),
+            _ => None,
+        }
+    }
+
+    /// GFN-FF, GFN2-xTB or g-xTB, through xTB, g-xTB or axtb.
+    pub fn is_xtb(self) -> bool {
+        self.xtb_method().is_some()
+    }
+
+    /// A whole-system potential from an external program or axtb, rather than classical parameter
+    /// tables: the xTB families, and SURFF.
+    pub fn is_system_potential(self) -> bool {
+        self.is_xtb() || self == Self::OrcaSurff
+    }
+
+    /// Whether this crate's integrator can run it. SURFF runs in ORCA only.
+    pub fn runs_on_dynamics(self) -> bool {
+        self != Self::OrcaSurff
+    }
+
+    /// In-process, through axtb.
+    pub fn is_native(self) -> bool {
+        matches!(
+            self,
+            Self::GfnffNative | Self::Gfn2Native | Self::GxtbNative
+        )
     }
 }
 
@@ -132,16 +195,21 @@ impl Default for FfParamSet {
 }
 
 impl FfParamSet {
-    /// Classical families load embedded tables; GFN-FF uses an installed xTB executable, or
-    /// `axtb-gfnff` for `GfnffNative`.
+    /// Classical families load embedded tables. xTB families use an installed xTB or g-xTB, or
+    /// axtb for the native ones.
     pub fn from_family(family: ForceFieldFamily) -> io::Result<Self> {
         match family {
             ForceFieldFamily::Amber => Self::new_amber(),
             ForceFieldFamily::Charmm36 => Self::new_charmm(),
             ForceFieldFamily::Opls => Self::new_opls(),
             ForceFieldFamily::OplsNucleic => Self::new_opls_nucleic(),
-            ForceFieldFamily::Gfnn => Ok(Self::new_gfnff()),
-            ForceFieldFamily::GfnffNative => Ok(Self::new_gfnff_native()),
+            ForceFieldFamily::Gfnn
+            | ForceFieldFamily::GfnffNative
+            | ForceFieldFamily::Gfn2
+            | ForceFieldFamily::Gfn2Native
+            | ForceFieldFamily::Gxtb
+            | ForceFieldFamily::GxtbNative => Ok(Self::new_xtb(family)),
+            ForceFieldFamily::OrcaSurff => Ok(Self::new_surff(surff::SurffSet::default())),
             ForceFieldFamily::Custom => Err(io::Error::other(
                 "Custom force fields require a backend, nonbonded rules and water model",
             )),
@@ -156,25 +224,55 @@ impl FfParamSet {
     }
 
     pub fn new_gfnff() -> Self {
-        Self {
-            family: ForceFieldFamily::Gfnn,
-            backend: Box::new(gfnff::GfnffSet::default()),
-            ..Self::default()
-        }
+        Self::new_xtb(ForceFieldFamily::Gfnn)
     }
 
     pub fn new_gfnff_native() -> Self {
+        Self::new_xtb(ForceFieldFamily::GfnffNative)
+    }
+
+    /// An xTB family's whole-system potential. Panics for other families.
+    pub fn new_xtb(family: ForceFieldFamily) -> Self {
+        let set = gfnff::GfnffSet {
+            method: family.xtb_method().expect("not an xTB family"),
+            engine: if family.is_native() {
+                gfnff::GfnffEngine::Native
+            } else {
+                gfnff::GfnffEngine::Auto
+            },
+            ..Default::default()
+        };
+
+        Self::from_xtb_set(set)
+    }
+
+    /// A whole-system potential from xTB settings; the family follows its method and engine.
+    pub fn from_xtb_set(set: gfnff::GfnffSet) -> Self {
         Self {
-            family: ForceFieldFamily::GfnffNative,
-            backend: Box::new(gfnff::GfnffSet {
-                engine: gfnff::GfnffEngine::Native,
-                ..Default::default()
-            }),
+            family: set.family(),
+            backend: Box::new(set),
             ..Self::default()
         }
     }
 
-    /// Either GFN-FF engine's settings.
+    /// SURFF, built and run by ORCA.
+    pub fn new_surff(set: surff::SurffSet) -> Self {
+        Self {
+            family: ForceFieldFamily::OrcaSurff,
+            backend: Box::new(set),
+            ..Self::default()
+        }
+    }
+
+    pub fn surff(&self) -> Option<&surff::SurffSet> {
+        (&*self.backend as &dyn Any).downcast_ref()
+    }
+
+    pub fn surff_mut(&mut self) -> Option<&mut surff::SurffSet> {
+        (&mut *self.backend as &mut dyn Any).downcast_mut()
+    }
+
+    /// The xTB families' settings: GFN-FF, GFN2-xTB or g-xTB, any engine.
     pub fn gfnff(&self) -> Option<&gfnff::GfnffSet> {
         (&*self.backend as &dyn Any).downcast_ref()
     }

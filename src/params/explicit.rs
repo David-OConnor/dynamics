@@ -31,7 +31,7 @@ pub struct ExplicitParams {
     pub exclusions: Vec<(usize, usize)>,
     /// 1-4 pairs, their scale factors, and LJ parameters if they differ from the atoms'.
     pub pairs_14: Vec<((usize, usize), Pair14)>,
-    /// The combining rule these LJ parameters are for. It must match the rest of the system.
+    /// The molecule's LJ combining rule.
     pub lj_combining: LjCombiningRule,
     /// Urey-Bradley terms, between the outer atoms of angles: (k kcal/mol/Å², r_0 Å), with
     /// energy k (r − r_0)².

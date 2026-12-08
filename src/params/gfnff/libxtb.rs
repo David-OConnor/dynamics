@@ -1,4 +1,5 @@
-//! Persistent GFN-FF calls through xTB's C API.
+//! Persistent GFN-FF and GFN2-xTB calls through xTB's C API. libxtb keeps GFN2-xTB's wavefunction
+//! in its results, so each SCF starts from the last.
 
 use std::{
     env,
@@ -12,7 +13,7 @@ use libloading::Library;
 use lin_alg::f32::Vec3;
 use na_seq::Element;
 
-use super::{BOHR_ANGSTROM, GfnffSet, HARTREE_KCAL};
+use super::{BOHR_ANGSTROM, GfnffSet, HARTREE_KCAL, XtbMethod};
 use crate::{
     ParamError,
     params::potential::{PotentialEvaluation, SystemPotential},
@@ -38,6 +39,7 @@ type NewMolecule = unsafe extern "C" fn(
     *const bool,
 ) -> Handle;
 type UpdateMolecule = unsafe extern "C" fn(Handle, Handle, *const f64, *const f64);
+/// Also loads GFN2-xTB: the same signature.
 type LoadGfnff = unsafe extern "C" fn(Handle, Handle, Handle, *const c_char);
 type Singlepoint = unsafe extern "C" fn(Handle, Handle, Handle, Handle);
 type GetValues = unsafe extern "C" fn(Handle, Handle, *mut f64);
@@ -69,6 +71,7 @@ struct Api {
     del_molecule: Delete,
     update_molecule: UpdateMolecule,
     load_gfnff: LoadGfnff,
+    load_gfn2: LoadGfnff,
     singlepoint: Singlepoint,
     get_energy: GetValues,
     get_gradient: GetValues,
@@ -163,6 +166,7 @@ impl Api {
                 del_molecule: symbol!("xtb_delMolecule", Delete),
                 update_molecule: symbol!("xtb_updateMolecule", UpdateMolecule),
                 load_gfnff: symbol!("xtb_loadGFNFF", LoadGfnff),
+                load_gfn2: symbol!("xtb_loadGFN2xTB", LoadGfnff),
                 singlepoint: symbol!("xtb_singlepoint", Singlepoint),
                 get_energy: symbol!("xtb_getEnergy", GetValues),
                 get_gradient: symbol!("xtb_getGradient", GetValues),
@@ -304,6 +308,9 @@ fn add_directory(candidates: &mut Vec<PathBuf>, directory: &Path) {
 #[derive(Debug)]
 pub(super) struct LibXtbPotential {
     api: Api,
+    method: XtbMethod,
+    /// OpenMP and OpenBLAS threads.
+    threads: c_int,
     environment: Handle,
     molecule: Handle,
     calculator: Handle,
@@ -313,6 +320,7 @@ pub(super) struct LibXtbPotential {
     gradient: Vec<f64>,
     charge: f64,
     _builtin_directory: Option<tempfile::TempDir>,
+    /// GFN-FF's. GFN2-xTB uses xTB's built-in parameters.
     parameter_file: CString,
     solvent: Option<CString>,
     failed: bool,
@@ -328,13 +336,12 @@ impl LibXtbPotential {
         elements: Vec<Element>,
         charge: f64,
     ) -> Result<Self, ParamError> {
-        if elements.is_empty()
-            || elements.len() > c_int::MAX as usize
-            || elements
-                .iter()
-                .any(|e| !(1..=86).contains(&e.atomic_number()))
-        {
-            return Err(ParamError::new("GFN-FF requires atoms with elements H–Rn"));
+        set.check_elements(&elements)?;
+        if elements.len() > c_int::MAX as usize {
+            return Err(ParamError::new("Too many atoms for libxtb"));
+        }
+        if set.method == XtbMethod::Gxtb {
+            return Err(ParamError::new("libxtb has no g-xTB"));
         }
 
         let solvent = set
@@ -351,7 +358,11 @@ impl LibXtbPotential {
         } else {
             None
         };
-        let parameter_file = if let Some(path) = &set.parameter_file {
+        let parameter_file = if let Some(path) = set
+            .parameter_file
+            .as_ref()
+            .filter(|_| set.method == XtbMethod::Gfnff)
+        {
             if !path.is_file() {
                 return Err(ParamError::new("GFN-FF parameter file does not exist"));
             }
@@ -372,9 +383,16 @@ impl LibXtbPotential {
         )
         .map_err(|_| ParamError::new("Invalid GFN-FF parameter path"))?;
         let count = elements.len();
+        // An SCF per evaluation, unlike GFN-FF, benefits from threads.
+        let threads = match set.method {
+            XtbMethod::Gfnff => 1,
+            _ => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        };
 
         Ok(Self {
             api: Api::load(set)?,
+            method: set.method,
+            threads: threads.min(c_int::MAX as usize) as c_int,
             environment: ptr::null_mut(),
             molecule: ptr::null_mut(),
             calculator: ptr::null_mut(),
@@ -421,13 +439,24 @@ impl LibXtbPotential {
                 return Err(ParamError::new("libxtb could not allocate its calculator"));
             }
 
-            (self.api.load_gfnff)(
-                self.environment,
-                self.molecule,
-                self.calculator,
-                self.parameter_file.as_ptr(),
-            );
-            self.api.check(self.environment, "load GFN-FF")?;
+            if self.method == XtbMethod::Gfnff {
+                (self.api.load_gfnff)(
+                    self.environment,
+                    self.molecule,
+                    self.calculator,
+                    self.parameter_file.as_ptr(),
+                );
+            } else {
+                // Null selects xTB's parameters.
+                (self.api.load_gfn2)(
+                    self.environment,
+                    self.molecule,
+                    self.calculator,
+                    ptr::null(),
+                );
+            }
+            self.api
+                .check(self.environment, &format!("load {}", self.method.name()))?;
             if let Some(solvent) = &self.solvent {
                 let set_solvent = self
                     .api
@@ -452,7 +481,7 @@ impl LibXtbPotential {
     unsafe fn calculate(&mut self) -> Result<f64, ParamError> {
         unsafe {
             for set_threads in &self.api.set_threads {
-                set_threads(1);
+                set_threads(self.threads);
             }
             if self.molecule.is_null() {
                 self.initialize()?;
@@ -472,7 +501,10 @@ impl LibXtbPotential {
                 self.calculator,
                 self.results,
             );
-            self.api.check(self.environment, "evaluate GFN-FF")?;
+            self.api.check(
+                self.environment,
+                &format!("evaluate {}", self.method.name()),
+            )?;
             let mut energy = f64::NAN;
             (self.api.get_energy)(self.environment, self.results, &mut energy);
             self.api.check(self.environment, "read energy")?;
@@ -503,9 +535,10 @@ impl SystemPotential for LibXtbPotential {
                 .flat_map(|p| p.to_arr())
                 .any(|v| !v.is_finite())
         {
-            return Err(ParamError::new(
-                "GFN-FF requires matching, finite coordinates",
-            ));
+            return Err(ParamError::new(&format!(
+                "{} requires matching, finite coordinates",
+                self.method.name()
+            )));
         }
 
         for (target, position) in self.positions.chunks_exact_mut(3).zip(positions) {
@@ -552,7 +585,7 @@ impl SystemPotential for LibXtbPotential {
             ));
         }
 
-        // The C API omits EEQ charges; retain the executable's initial assignment.
+        // The C API omits GFN-FF's EEQ charges; retain the executable's initial assignment.
         Ok(PotentialEvaluation {
             energy,
             forces,

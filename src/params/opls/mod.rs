@@ -51,6 +51,7 @@ pub struct OplsSet {
     /// Protein residue templates: atom types, charges, and topology. From `aminoacids.rtp`.
     pub templates: Rtp,
     small_mol: small_mol::SmallMolSet,
+    nucleotides: nucleic::NucleotideSet,
 }
 
 mod known;
@@ -87,10 +88,13 @@ impl OplsSet {
 
         let small_mol = small_mol::SmallMolSet::new()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.descrip))?;
+        let nucleotides = nucleic::NucleotideSet::bundled()?;
+
         Ok(Self {
             tables,
             templates,
             small_mol,
+            nucleotides,
         })
     }
 
@@ -795,9 +799,9 @@ impl crate::params::ForceFieldBackend for OplsSet {
                 )?))
             }
 
-            crate::FfMolType::Dna | crate::FfMolType::Rna => Err(error(
-                "Select OPLS-AA/RESP (DNA/RNA) to parameterize nucleotides",
-            )),
+            crate::FfMolType::Dna | crate::FfMolType::Rna => {
+                Ok(Box::new(self.nucleotides.type_nucleotides(molecule)?))
+            }
 
             crate::FfMolType::SmallOrganic => Ok(Box::new(self.small_mol.prepare_provider(
                 &molecule.atoms,

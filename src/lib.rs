@@ -853,6 +853,7 @@ impl MdState {
         let mut solute_atom_count = 0;
         // The 1-4 scale factors of each atom's force field. Shares indices with `atoms_md`.
         let mut atom_scale_14 = Vec::new();
+        let mut atom_lj_rules = Vec::new();
         // Per molecule: (first atom index, atom count, adjacency list with local indices,
         // explicit parameters). We index parameters per molecule.
         let mut mol_ranges = Vec::new();
@@ -894,6 +895,9 @@ impl MdState {
             let explicit = prepared
                 .explicit_params
                 .expect("parameterize returns resolved parameters");
+            if param_set.family == ForceFieldFamily::Opls {
+                atom_lj_rules.extend(std::iter::repeat_n(explicit.lj_combining, atoms.len()));
+            }
 
             let atom_posits: Vec<Vec3> = match &mol.atom_posits {
                 Some(a) => a.iter().map(|p| (*p).into()).collect(),
@@ -920,11 +924,13 @@ impl MdState {
             // Use the same connectivity as the resolved OPLS templates.
             let adjacency_list_ = if matches!(
                 (param_set.family, mol.ff_mol_type),
-                (ForceFieldFamily::Opls, FfMolType::Peptide)
-                    | (
-                        ForceFieldFamily::OplsNucleic,
-                        FfMolType::Dna | FfMolType::Rna
-                    )
+                (
+                    ForceFieldFamily::Opls,
+                    FfMolType::Peptide | FfMolType::Dna | FfMolType::Rna
+                ) | (
+                    ForceFieldFamily::OplsNucleic,
+                    FfMolType::Dna | FfMolType::Rna
+                )
             ) {
                 let mut adjacency = vec![Vec::new(); atoms.len()];
                 for &((i, j), _) in &explicit.bonds {
@@ -1065,7 +1071,13 @@ impl MdState {
         // Set up our LJ cache. Do this prior to building neighbors for the first time,
         // as that also sets up the GPU-struct LJ data.
         let lj_combining = param_set.nonbonded_rules.lj_combining;
-        result.lj_tables = LjTables::new(&result.atoms, &water_model, lj_combining, &nbfix);
+        result.lj_tables = LjTables::new(
+            &result.atoms,
+            &water_model,
+            lj_combining,
+            &nbfix,
+            &atom_lj_rules,
+        );
         result.neighbors_nb = NeighborsNb::new(result.cfg.neighbor_skin, result.cfg.coulomb_cutoff);
 
         // Custom solvent molecules were pre-packed and added to `all_mols` before the atom-
@@ -1140,7 +1152,13 @@ impl MdState {
 
         // Rebuild the LJ table to include any ions that were appended after the initial build.
         if n_ions > 0 {
-            result.lj_tables = LjTables::new(&result.atoms, &water_model, lj_combining, &nbfix);
+            result.lj_tables = LjTables::new(
+                &result.atoms,
+                &water_model,
+                lj_combining,
+                &nbfix,
+                &atom_lj_rules,
+            );
         }
 
         // Calc DOF only after all atoms and solvent are initialized.

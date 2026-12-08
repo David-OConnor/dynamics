@@ -5,7 +5,7 @@ use std::{any::Any, fmt::Debug};
 use bio_files::{AtomGeneric, md_params::ForceFieldParams};
 
 use super::{ExplicitParams, FfParamSet, NonBondedRules};
-use crate::{MolDynamics, ParamError};
+use crate::{FfMolType, ForceFieldFamily, LjCombiningRule, MolDynamics, ParamError};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkPolicy {
@@ -146,7 +146,7 @@ impl FfParamSet {
         }
 
         if let Some(parameters) = &molecule.explicit_params {
-            validate_parameters(parameters, molecule.atoms.len(), &self.nonbonded_rules)?;
+            self.validate_parameters(molecule, parameters)?;
             let charges = input_charges(&molecule.atoms)?;
             return Ok(Parameterization {
                 atom_types: molecule
@@ -183,17 +183,31 @@ impl FfParamSet {
             return Err(ParamError::new("Invalid partial charge assignment"));
         }
         let parameters = typed.assign_parameters(&self.nonbonded_rules)?;
-        validate_parameters(
-            &parameters.explicit,
-            molecule.atoms.len(),
-            &self.nonbonded_rules,
-        )?;
+        self.validate_parameters(molecule, &parameters.explicit)?;
+
         Ok(Parameterization {
             atom_types: typed.atom_types().to_vec(),
             type_source: typed.source().into(),
             partial_charges,
             parameters,
         })
+    }
+
+    fn validate_parameters(
+        &self,
+        molecule: &MolDynamics,
+        parameters: &ExplicitParams,
+    ) -> Result<(), ParamError> {
+        let opls_resp = self.family == ForceFieldFamily::Opls
+            && matches!(molecule.ff_mol_type, FfMolType::Dna | FfMolType::Rna)
+            && parameters.lj_combining == LjCombiningRule::LorentzBerthelot;
+        if !opls_resp && parameters.lj_combining != self.nonbonded_rules.lj_combining {
+            return Err(ParamError::new(
+                "Molecule and parameter set use different LJ combining rules",
+            ));
+        }
+
+        parameters.validate(molecule.atoms.len())
     }
 
     pub fn parameterize(&self, molecule: &MolDynamics) -> Result<MolDynamics, ParamError> {
@@ -268,19 +282,6 @@ pub(crate) fn input_charges(atoms: &[AtomGeneric]) -> Result<Vec<f32>, ParamErro
             })
         })
         .collect()
-}
-
-pub(crate) fn validate_parameters(
-    parameters: &ExplicitParams,
-    atom_count: usize,
-    rules: &NonBondedRules,
-) -> Result<(), ParamError> {
-    if parameters.lj_combining != rules.lj_combining {
-        return Err(ParamError::new(
-            "Molecule and parameter set use different LJ combining rules",
-        ));
-    }
-    parameters.validate(atom_count)
 }
 
 /// Joint provider result, used when an imported/cached/generated topology supplies all stages.

@@ -1,7 +1,9 @@
-//! GFN-FF through xTB, with a private working directory and retained topology; or in-process
-//! through `axtb-gfnff` ([`GfnffEngine::Native`]).
+//! xTB-family whole-system potentials: GFN-FF, GFN2-xTB and g-xTB ([`XtbMethod`]). Through xTB
+//! (g-xTB's build for g-xTB), with a private working directory and, for GFN-FF, retained
+//! topology; or in-process through axtb ([`GfnffEngine::Native`]).
 //!
 //! The xTB engines require [xTB](https://doi.org/10.1002/wcms.1493) to be installed. [xtB release binaries](https://github.com/grimme-lab/xtb/releases)
+//! [g-xTB](https://github.com/grimme-lab/g-xtb) is a separate xtb build.
 //! Dynamics integrates; libxtb supplies forces, with an executable fallback.
 
 mod libxtb;
@@ -26,7 +28,7 @@ use lin_alg::f32::Vec3;
 use tempfile::TempDir;
 
 use super::{
-    ForceFieldBackend, ParameterizationOptions, TypedTopology,
+    ForceFieldBackend, ForceFieldFamily, ParameterizationOptions, TypedTopology,
     potential::{EnergyComponent, PotentialEvaluation, SystemPotential, SystemPotentialBackend},
 };
 use crate::{AtomDynamics, HydrogenConstraint, MdConfig, MolDynamics, ParamError, SimBox, Solvent};
@@ -38,10 +40,58 @@ const HARTREE_KCAL: f64 = 627.509_474_063_1;
 pub enum GfnffEngine {
     #[default]
     Auto,
+    /// GFN-FF and GFN2-xTB only.
     Library,
     Executable,
-    /// `axtb-gfnff`, in-process. No xTB, and no ALPB solvation.
+    /// axtb, in-process. No xTB. GFN-FF has no ALPB here.
     Native,
+}
+
+/// What computes the potential.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XtbMethod {
+    /// Force field: topology from the first geometry, EEQ charges.
+    #[default]
+    Gfnff,
+    /// Semiempirical tight binding; an SCF each evaluation. Mulliken charges.
+    Gfn2,
+    /// Tight binding approximating ωB97M-V/def2-TZVPPD; costlier than GFN2-xTB.
+    Gxtb,
+}
+
+impl XtbMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gfnff => "GFN-FF",
+            Self::Gfn2 => "GFN2-xTB",
+            Self::Gxtb => "g-xTB",
+        }
+    }
+
+    /// GFN-FF and GFN2-xTB end at radon; g-xTB at lawrencium.
+    pub fn max_atomic_number(self) -> u8 {
+        match self {
+            Self::Gxtb => 103,
+            _ => 86,
+        }
+    }
+
+    /// The xtb flags selecting the method.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Gfnff => &["--gfnff"],
+            Self::Gfn2 => &["--gfn", "2"],
+            Self::Gxtb => &["--gxtb"],
+        }
+    }
+
+    /// The file xtb writes atomic charges to.
+    fn charges_file(self) -> &'static str {
+        match self {
+            Self::Gfnff => "gfnff_charges",
+            _ => "charges",
+        }
+    }
 }
 
 /// Terms evaluated by xTB; LJ mixing and Amber PME do not apply.
@@ -81,15 +131,18 @@ pub const TERMS: &[(&str, &str)] = &[
     ("Gsolv", "ALPB solvation free energy (when enabled)"),
 ];
 
+/// Settings of an xTB-family potential: GFN-FF, GFN2-xTB or g-xTB, per `method`.
 #[derive(Clone, Debug)]
 pub struct GfnffSet {
+    pub method: XtbMethod,
     /// Force evaluator used by Dynamics. Inspection uses the executable.
     pub engine: GfnffEngine,
     /// Shared library file or directory; otherwise XTB_LIBRARY and standard locations.
     pub library: Option<PathBuf>,
-    /// xTB executable; otherwise XTB_EXECUTABLE, then xtb on PATH.
+    /// xTB executable; otherwise XTB_EXECUTABLE, then xtb on PATH. For g-xTB, g-xTB's build;
+    /// otherwise GXTB_EXECUTABLE.
     pub executable: Option<PathBuf>,
-    /// Optional xTB GFN-FF parameter file; otherwise xTB's built-in parameters.
+    /// Optional xTB GFN-FF parameter file; otherwise xTB's built-in parameters. GFN-FF only.
     pub parameter_file: Option<PathBuf>,
     /// Integer system charge in e; defaults to zero. Input partial charges are ignored.
     pub total_charge: Option<f64>,
@@ -107,6 +160,7 @@ pub struct GfnffSet {
 impl Default for GfnffSet {
     fn default() -> Self {
         Self {
+            method: XtbMethod::Gfnff,
             engine: GfnffEngine::Auto,
             library: None,
             executable: None,
@@ -120,12 +174,39 @@ impl Default for GfnffSet {
 }
 
 impl GfnffSet {
+    /// The family of this method and engine.
+    pub fn family(&self) -> ForceFieldFamily {
+        let native = self.engine == GfnffEngine::Native;
+
+        match (self.method, native) {
+            (XtbMethod::Gfnff, false) => ForceFieldFamily::Gfnn,
+            (XtbMethod::Gfnff, true) => ForceFieldFamily::GfnffNative,
+            (XtbMethod::Gfn2, false) => ForceFieldFamily::Gfn2,
+            (XtbMethod::Gfn2, true) => ForceFieldFamily::Gfn2Native,
+            (XtbMethod::Gxtb, false) => ForceFieldFamily::Gxtb,
+            (XtbMethod::Gxtb, true) => ForceFieldFamily::GxtbNative,
+        }
+    }
+
+    /// Whether ALPB implicit solvent is available. Not for native GFN-FF, or g-xTB's program.
+    pub fn has_alpb(&self) -> bool {
+        let native = self.engine == GfnffEngine::Native;
+
+        match self.method {
+            XtbMethod::Gfnff => !native,
+            XtbMethod::Gfn2 => true,
+            XtbMethod::Gxtb => native,
+        }
+    }
+
     fn validated_alpb_solvent(&self) -> Result<Option<&str>, ParamError> {
+        let name = self.method.name();
         let solvent = self.alpb_solvent.as_deref().map(str::trim);
-        if self.engine == GfnffEngine::Native && solvent.is_some() {
-            return Err(ParamError::new(
-                "Native GFN-FF has no implicit solvent. Use GFN-FF through xTB for ALPB.",
-            ));
+        if !self.has_alpb() && solvent.is_some() {
+            return Err(ParamError::new(&format!(
+                "{} has no ALPB implicit solvent here",
+                self.family().name()
+            )));
         }
 
         if solvent.is_some_and(|s| {
@@ -133,9 +214,9 @@ impl GfnffSet {
                 || s.starts_with('-')
                 || s.chars().any(|c| c.is_whitespace() || c.is_control())
         }) {
-            return Err(ParamError::new(
-                "GFN-FF ALPB solvent must be a single xTB solvent name, such as water or methanol",
-            ));
+            return Err(ParamError::new(&format!(
+                "{name} ALPB solvent must be a single xTB solvent name, such as water or methanol"
+            )));
         }
 
         Ok(solvent)
@@ -145,12 +226,32 @@ impl GfnffSet {
     pub fn charge(&self) -> Result<f64, ParamError> {
         let charge = self.total_charge.unwrap_or(0.);
         if !charge.is_finite() || (charge - charge.round()).abs() >= 1e-6 {
-            return Err(ParamError::new(
-                "GFN-FF total charge must be a finite integer",
-            ));
+            return Err(ParamError::new(&format!(
+                "{} total charge must be a finite integer",
+                self.method.name()
+            )));
         }
 
         Ok(charge)
+    }
+
+    /// Reject elements past the method's last.
+    fn check_elements(&self, elements: &[na_seq::Element]) -> Result<(), ParamError> {
+        let max = self.method.max_atomic_number();
+        if elements.is_empty()
+            || elements
+                .iter()
+                .any(|e| !(1..=max).contains(&e.atomic_number()))
+        {
+            let last = if max == 86 { "Rn" } else { "Lr" };
+
+            return Err(ParamError::new(&format!(
+                "{} requires atoms with elements H–{last}",
+                self.method.name()
+            )));
+        }
+
+        Ok(())
     }
 
     /// Inspect one geometry; the report includes xTB's energy components and EEQ charges.
@@ -164,8 +265,7 @@ impl GfnffSet {
         };
 
         if self.engine == GfnffEngine::Native {
-            self.validated_alpb_solvent()?;
-            return native::NativePotential::new(&elements, charge)?.evaluate(&positions);
+            return native::NativePotential::new(self, &elements, charge)?.evaluate(&positions);
         }
 
         let mut evaluator = XtbPotential::new(self, elements, charge)?;
@@ -218,13 +318,24 @@ impl GfnffSet {
         Ok(topology_cache::key(&base, elements, positions))
     }
 
-    /// `executable`, else XTB_EXECUTABLE, else `xtb` on PATH.
+    /// `executable`, else XTB_EXECUTABLE, else `xtb` on PATH. For g-xTB, GXTB_EXECUTABLE, and
+    /// never PATH, where `xtb` is xTB's.
     fn resolved_executable(&self) -> Result<PathBuf, ParamError> {
-        let executable = self
-            .executable
-            .clone()
-            .or_else(|| env::var_os("XTB_EXECUTABLE").map(PathBuf::from))
-            .unwrap_or_else(|| "xtb".into());
+        let executable = if self.method == XtbMethod::Gxtb {
+            self.executable
+                .clone()
+                .or_else(|| env::var_os("GXTB_EXECUTABLE").map(PathBuf::from))
+                .ok_or_else(|| {
+                    ParamError::new(
+                        "g-xTB requires g-xTB's xtb build. Install it, or set its path or GXTB_EXECUTABLE.",
+                    )
+                })?
+        } else {
+            self.executable
+                .clone()
+                .or_else(|| env::var_os("XTB_EXECUTABLE").map(PathBuf::from))
+                .unwrap_or_else(|| "xtb".into())
+        };
         if executable.components().count() <= 1 {
             return Ok(executable);
         }
@@ -236,11 +347,7 @@ impl GfnffSet {
 
 impl ForceFieldBackend for GfnffSet {
     fn name(&self) -> &str {
-        if self.engine == GfnffEngine::Native {
-            "GFN-FF (native)"
-        } else {
-            "GFN-FF (xTB)"
-        }
+        self.family().name()
     }
 
     fn system_potential(&self) -> Option<&dyn SystemPotentialBackend> {
@@ -252,9 +359,10 @@ impl ForceFieldBackend for GfnffSet {
         _: &'a MolDynamics,
         _: &ParameterizationOptions,
     ) -> Result<Box<dyn TypedTopology + 'a>, ParamError> {
-        Err(ParamError::new(
-            "GFN-FF uses a whole-system potential, not classical parameter tables",
-        ))
+        Err(ParamError::new(&format!(
+            "{} uses a whole-system potential, not classical parameter tables",
+            self.method.name()
+        )))
     }
 }
 
@@ -264,18 +372,20 @@ impl SystemPotentialBackend for GfnffSet {
             || cfg.barostat_cfg.is_some()
             || cfg.hydrogen_constraint != HydrogenConstraint::Flexible
         {
-            return Err(ParamError::new(
-                "GFN-FF requires no generated solvent or barostat and flexible hydrogens. Use MdConfig::for_family(Gfnn); set GfnffSet::alpb_solvent for implicit solvent.",
-            ));
+            return Err(ParamError::new(&format!(
+                "{} requires no generated solvent or barostat and flexible hydrogens. Use MdConfig::for_family; set GfnffSet::alpb_solvent for implicit solvent.",
+                self.method.name()
+            )));
         }
 
         if cfg.overrides.bonded_disabled
             || cfg.overrides.coulomb_disabled
             || cfg.overrides.lj_disabled
         {
-            return Err(ParamError::new(
-                "GFN-FF cannot disable individual energy terms",
-            ));
+            return Err(ParamError::new(&format!(
+                "{} cannot disable individual energy terms",
+                self.method.name()
+            )));
         }
 
         self.validated_alpb_solvent()?;
@@ -286,10 +396,15 @@ impl SystemPotentialBackend for GfnffSet {
 
     fn prepare(&self, molecule: &MolDynamics) -> Result<MolDynamics, ParamError> {
         let evaluation = self.inspect(molecule)?;
+        let prefix = match self.method {
+            XtbMethod::Gfnff => "gfnff",
+            XtbMethod::Gfn2 => "gfn2",
+            XtbMethod::Gxtb => "gxtb",
+        };
         let mut result = molecule.clone();
-        for (atom, charge) in result.atoms.iter_mut().zip(evaluation.charges.unwrap()) {
-            atom.force_field_type = Some(format!("gfnff_{}", atom.element.to_letter()));
-            atom.partial_charge = Some(charge);
+        for (i, atom) in result.atoms.iter_mut().enumerate() {
+            atom.force_field_type = Some(format!("{prefix}_{}", atom.element.to_letter()));
+            atom.partial_charge = evaluation.charges.as_ref().map(|q| q[i]);
         }
         result.explicit_params = None;
         result.mol_specific_params = None;
@@ -307,11 +422,13 @@ impl SystemPotentialBackend for GfnffSet {
         let elements: Vec<_> = atoms.iter().map(|a| a.element).collect();
 
         if self.engine == GfnffEngine::Native {
-            self.validated_alpb_solvent()?;
-            return Ok(Box::new(native::NativePotential::new(&elements, charge)?));
+            return Ok(Box::new(native::NativePotential::new(
+                self, &elements, charge,
+            )?));
         }
 
-        if self.engine != GfnffEngine::Executable {
+        // g-xTB's build has no C API.
+        if self.engine != GfnffEngine::Executable && self.method != XtbMethod::Gxtb {
             match libxtb::LibXtbPotential::new(self, elements.clone(), charge) {
                 Ok(mut potential) => {
                     // The C API omits EEQ charges; initialize them through the executable.
@@ -319,7 +436,7 @@ impl SystemPotentialBackend for GfnffSet {
                     potential.initial_charges = XtbPotential::new(self, elements.clone(), charge)?
                         .evaluate(&positions)?
                         .charges;
-                    println!("Using libxtb for GFN-FF forces.");
+                    println!("Using libxtb for {} forces.", self.method.name());
 
                     return Ok(Box::new(potential));
                 }
@@ -342,6 +459,7 @@ impl SystemPotentialBackend for GfnffSet {
 struct XtbPotential {
     directory: TempDir,
     executable: PathBuf,
+    method: XtbMethod,
     elements: Vec<na_seq::Element>,
     charge: f64,
     alpb_solvent: Option<String>,
@@ -358,23 +476,20 @@ impl XtbPotential {
         elements: Vec<na_seq::Element>,
         charge: f64,
     ) -> Result<Self, ParamError> {
-        if elements.is_empty()
-            || elements
-                .iter()
-                .any(|e| !(1..=86).contains(&e.atomic_number()))
-        {
-            return Err(ParamError::new("GFN-FF requires atoms with elements H–Rn"));
-        }
+        set.check_elements(&elements)?;
 
         if set.timeout.is_zero() {
             return Err(ParamError::new("xTB timeout must be positive"));
         }
         let alpb_solvent = set.validated_alpb_solvent()?.map(str::to_owned);
 
-        let directory = tempfile::Builder::new()
-            .prefix("dynamics-gfnff-")
-            .tempdir()?;
-        let parameters = set.parameter_file.as_ref().map(fs::read).transpose()?;
+        let directory = tempfile::Builder::new().prefix("dynamics-xtb-").tempdir()?;
+        let parameters = set
+            .parameter_file
+            .as_ref()
+            .filter(|_| set.method == XtbMethod::Gfnff)
+            .map(fs::read)
+            .transpose()?;
         if let Some(parameters) = &parameters {
             fs::write(directory.path().join(".param_gfnff.xtb"), parameters)?;
         }
@@ -385,6 +500,7 @@ impl XtbPotential {
         Ok(Self {
             directory,
             executable,
+            method: set.method,
             elements,
             charge,
             alpb_solvent,
@@ -397,20 +513,22 @@ impl XtbPotential {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
+        // An SCF per evaluation, unlike GFN-FF, benefits from threads.
+        let threads = match self.method {
+            XtbMethod::Gfnff => 1,
+            _ => thread::available_parallelism().map_or(1, |n| n.get()),
+        }
+        .to_string();
 
         command
             .current_dir(self.directory.path())
-            .args([
-                "geometry.xyz",
-                "--gfnff",
-                "--grad",
-                "--chrg",
-                &self.charge.to_string(),
-            ])
+            .arg("geometry.xyz")
+            .args(self.method.args())
+            .args(["--grad", "--chrg", &self.charge.to_string()])
             .env("XTBPATH", self.directory.path())
             .env("XTBHOME", self.directory.path())
-            .env("OMP_NUM_THREADS", "1")
-            .env("MKL_NUM_THREADS", "1")
+            .env("OMP_NUM_THREADS", &threads)
+            .env("MKL_NUM_THREADS", &threads)
             .stdin(Stdio::null());
 
         if let Some(solvent) = &self.alpb_solvent {
@@ -453,11 +571,11 @@ impl XtbPotential {
                     let _ = child.kill();
                     let _ = child.wait();
 
-                    return Err(ParamError::new(if cancelled {
-                        "GFN-FF evaluation cancelled"
-                    } else {
-                        "GFN-FF evaluation timed out"
-                    }));
+                    return Err(ParamError::new(&format!(
+                        "{} evaluation {}",
+                        self.method.name(),
+                        if cancelled { "cancelled" } else { "timed out" }
+                    )));
                 }
                 Err(error) => {
                     let _ = child.kill();
@@ -493,6 +611,7 @@ impl XtbPotential {
 
 impl SystemPotential for XtbPotential {
     fn evaluate(&mut self, positions: &[Vec3]) -> Result<PotentialEvaluation, ParamError> {
+        let gfnff = self.method == XtbMethod::Gfnff;
         let count = self.elements.len();
         if positions.len() != count
             || positions
@@ -500,18 +619,19 @@ impl SystemPotential for XtbPotential {
                 .flat_map(|p| p.to_arr())
                 .any(|v| !v.is_finite())
         {
-            return Err(ParamError::new(
-                "GFN-FF requires matching, finite coordinates",
-            ));
+            return Err(ParamError::new(&format!(
+                "{} requires matching, finite coordinates",
+                self.method.name()
+            )));
         }
-        if self.initialized && !self.directory.path().join("gfnff_topo").is_file() {
+        if gfnff && self.initialized && !self.directory.path().join("gfnff_topo").is_file() {
             return Err(ParamError::new(
                 "GFN-FF topology cache was lost; rebuild the simulation",
             ));
         }
 
         let mut xyz = File::create(self.directory.path().join("geometry.xyz"))?;
-        writeln!(xyz, "{count}\nDynamics GFN-FF")?;
+        writeln!(xyz, "{count}\nDynamics {}", self.method.name())?;
         for (element, position) in self.elements.iter().zip(positions) {
             writeln!(
                 xyz,
@@ -524,8 +644,9 @@ impl SystemPotential for XtbPotential {
         }
         drop(xyz);
 
-        // These outputs must belong to this evaluation; retain only the topology cache.
-        for name in ["gradient", "gfnff_charges"] {
+        // These outputs must belong to this evaluation. Retain the topology cache, and the SCF
+        // restart (`xtbrestart`), which xtb starts the next SCF from.
+        for name in ["gradient", self.method.charges_file()] {
             let path = self.directory.path().join(name);
             if path.exists() {
                 fs::remove_file(path)?;
@@ -533,7 +654,7 @@ impl SystemPotential for XtbPotential {
         }
 
         let topology = self.directory.path().join("gfnff_topo");
-        let cache_key = (!self.initialized).then(|| {
+        let cache_key = (gfnff && !self.initialized).then(|| {
             let key = topology_cache::key(&self.cache_base, &self.elements, positions);
             topology_cache::fetch(&key, &topology);
 
@@ -542,12 +663,16 @@ impl SystemPotential for XtbPotential {
 
         let output = self.run(self.initialized.then_some(self.timeout))?;
         let reused = output.contains("GFN-FF topology read from file successfully");
-        if self.initialized && !reused {
+        if gfnff && self.initialized && !reused {
             return Err(ParamError::new(
                 "xTB did not reuse the fixed GFN-FF topology",
             ));
         }
-        let (energy, components) = parse_energy(&output, self.alpb_solvent.is_some())?;
+        let (energy, components) = if gfnff {
+            parse_energy(&output, self.alpb_solvent.is_some())?
+        } else {
+            parse_tb_energy(&output)?
+        };
 
         let gradient = fs::read_to_string(self.directory.path().join("gradient"))?;
         let lines: Vec<_> = gradient.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -572,23 +697,34 @@ impl SystemPotential for XtbPotential {
             ));
         }
 
-        let charges = fs::read_to_string(self.directory.path().join("gfnff_charges"))?;
-        let charges: Option<Vec<_>> = charges
-            .split_whitespace()
-            .map(|v| parse_number(v).map(|q| q as f32))
-            .collect();
+        // Tight-binding charges are informational, so a build that omits them still runs.
+        let charges_path = self.directory.path().join(self.method.charges_file());
+        let charges = if gfnff || charges_path.is_file() {
+            let text = fs::read_to_string(charges_path)?;
+            let charges: Option<Vec<_>> = text
+                .split_whitespace()
+                .map(|v| parse_number(v).map(|q| q as f32))
+                .collect();
 
-        let charges = charges.ok_or_else(|| ParamError::new("Invalid xTB EEQ charge"))?;
-        if charges.len() != count
-            || (charges.iter().map(|q| *q as f64).sum::<f64>() - self.charge).abs()
-                > 1e-5 * count as f64
-            || forces
-                .iter()
-                .flat_map(|f| f.to_arr())
-                .chain(charges.iter().copied())
-                .any(|v| !v.is_finite())
+            Some(charges.ok_or_else(|| ParamError::new("Invalid xTB atomic charge"))?)
+        } else {
+            None
+        };
+        // Mulliken charges, as xtb prints them, sum to the total charge less precisely than EEQ.
+        let tolerance = if gfnff { 1e-5 } else { 1e-3 } * count as f64;
+        if charges.as_ref().is_some_and(|q| {
+            q.len() != count
+                || (q.iter().map(|q| *q as f64).sum::<f64>() - self.charge).abs() > tolerance
+                || q.iter().any(|v| !v.is_finite())
+        }) || forces
+            .iter()
+            .flat_map(|f| f.to_arr())
+            .any(|v| !v.is_finite())
         {
-            return Err(ParamError::new("Invalid GFN-FF forces or charges"));
+            return Err(ParamError::new(&format!(
+                "Invalid {} forces or charges",
+                self.method.name()
+            )));
         }
 
         if let Some(key) = cache_key
@@ -601,7 +737,7 @@ impl SystemPotential for XtbPotential {
         Ok(PotentialEvaluation {
             energy,
             forces,
-            charges: Some(charges),
+            charges,
             components,
         })
     }
@@ -646,6 +782,43 @@ fn parse_energy(output: &str, alpb: bool) -> Result<(f64, Vec<EnergyComponent>),
         return Err(ParamError::new(
             "Incomplete or inconsistent GFN-FF energy components",
         ));
+    }
+
+    Ok((energy, components))
+}
+
+/// GFN2-xTB and g-xTB: the total, and the summary's top-level terms if they add up to it.
+fn parse_tb_energy(output: &str) -> Result<(f64, Vec<EnergyComponent>), ParamError> {
+    let mut components: Vec<EnergyComponent> = Vec::new();
+    let mut energy = None;
+
+    for line in output.lines() {
+        let Some(line) = line.trim().strip_prefix("::") else {
+            continue;
+        };
+        let Some((label_value, _)) = line.split_once(" Eh ") else {
+            continue;
+        };
+        let mut parts: Vec<_> = label_value.split_whitespace().collect();
+        let Some(value) = parts.pop().and_then(parse_number) else {
+            continue;
+        };
+        let name = parts.join(" ");
+        if name == "total energy" {
+            energy = Some(value * HARTREE_KCAL);
+            // xtb may print the summary more than once; keep the last.
+            components.clear();
+        } else if !name.starts_with("->") && !name.starts_with("total") {
+            components.push(EnergyComponent {
+                name,
+                energy: value * HARTREE_KCAL,
+            });
+        }
+    }
+
+    let energy = energy.ok_or_else(|| ParamError::new("Missing xTB total energy"))?;
+    if (components.iter().map(|c| c.energy).sum::<f64>() - energy).abs() > 1e-4 {
+        components.clear();
     }
 
     Ok((energy, components))

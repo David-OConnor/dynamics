@@ -124,6 +124,28 @@ pub enum LjCombiningRule {
 }
 
 impl LjCombiningRule {
+    pub(crate) fn for_system(self, mut rules: impl Iterator<Item = Self>) -> Self {
+        let Some(first) = rules.next() else {
+            return self;
+        };
+
+        if rules.all(|rule| rule == first) {
+            first
+        } else {
+            self
+        }
+    }
+
+    /// Keep a shared molecule rule, or use the system rule for unlike solutes.
+    /// Water and added ions use the rule of their solute partner.
+    fn for_pair(self, a: Option<Self>, b: Option<Self>) -> Self {
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => a,
+            (Some(rule), None) | (None, Some(rule)) => rule,
+            _ => self,
+        }
+    }
+
     /// Returns (σ, ε) for a pair. Order doesn't matter.
     pub fn combine(self, sigma_0: f32, eps_0: f32, sigma_1: f32, eps_1: f32) -> (f32, f32) {
         let σ = match self {
@@ -227,7 +249,14 @@ impl LjTables {
         water_model: &WaterModel,
         rule: LjCombiningRule,
         nbfix: &NbFix,
+        atom_rules: &[LjCombiningRule],
     ) -> Self {
+        let rule = rule.for_system(atom_rules.iter().copied());
+        let atom_rules = if atom_rules.iter().all(|&r| r == rule) {
+            &[]
+        } else {
+            atom_rules
+        };
         let n_std = atoms.len();
         let (s_o, e_o) = (water_model.lj_sigma_o, water_model.lj_eps_o);
         let (s_h, e_h) = (water_model.lj_sigma_h, water_model.lj_eps_h);
@@ -279,7 +308,9 @@ impl LjTables {
                     std.push(v);
                     continue;
                 }
-                std.push(rule.combine(
+                let pair_rule =
+                    rule.for_pair(atom_rules.get(i_0).copied(), atom_rules.get(i_1).copied());
+                std.push(pair_rule.combine(
                     atom_0.lj_sigma,
                     atom_0.lj_eps,
                     atom_1.lj_sigma,
@@ -291,9 +322,10 @@ impl LjTables {
         // One LJ pair per dynamic atom vs solvent O, and vs solvent H.
         let mut water_std = Vec::with_capacity(n_std);
         let mut water_std_h = Vec::with_capacity(n_std);
-        for atom in atoms {
-            water_std.push(rule.combine(atom.lj_sigma, atom.lj_eps, s_o, e_o));
-            water_std_h.push(rule.combine(atom.lj_sigma, atom.lj_eps, s_h, e_h));
+        for (i, atom) in atoms.iter().enumerate() {
+            let water_rule = rule.for_pair(atom_rules.get(i).copied(), None);
+            water_std.push(water_rule.combine(atom.lj_sigma, atom.lj_eps, s_o, e_o));
+            water_std_h.push(water_rule.combine(atom.lj_sigma, atom.lj_eps, s_h, e_h));
         }
 
         Self {

@@ -29,7 +29,10 @@ impl NucleotideSet {
         })
     }
 
-    fn type_nucleotides(&self, mol: &MolDynamics) -> Result<TypedOplsPolymer, ParamError> {
+    pub(super) fn type_nucleotides(
+        &self,
+        mol: &MolDynamics,
+    ) -> Result<TypedOplsPolymer, ParamError> {
         let dna = match mol.ff_mol_type {
             FfMolType::Dna => true,
             FfMolType::Rna => false,

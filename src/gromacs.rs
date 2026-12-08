@@ -2,14 +2,14 @@
 //! dynamics. This preserves OPLS residue torsions and CHARMM's additional terms.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
 };
 
 use bio_files::gromacs::forcefield::{ForceField, TopologyConfig, WaterModel as GmxWater};
 
 use crate::{
-    ForceFieldFamily, MolDynamics, ParamError,
+    ForceFieldFamily, LjCombiningRule, MolDynamics, ParamError,
     params::{FfParamSet, charmm::cmap::CmapGrid},
     solvent::WaterModel,
 };
@@ -29,8 +29,14 @@ pub fn topology_config(set: &FfParamSet, water: Option<&WaterModel>) -> Topology
             ForceFieldFamily::Charmm36 => ForceField::Charmm36,
             ForceFieldFamily::Opls | ForceFieldFamily::OplsNucleic => ForceField::Opls,
             ForceFieldFamily::Custom => ForceField::Amber,
-            ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative => {
-                unreachable!("GFN-FF requires its native evaluator")
+            ForceFieldFamily::Gfnn
+            | ForceFieldFamily::GfnffNative
+            | ForceFieldFamily::Gfn2
+            | ForceFieldFamily::Gfn2Native
+            | ForceFieldFamily::Gxtb
+            | ForceFieldFamily::GxtbNative
+            | ForceFieldFamily::OrcaSurff => {
+                unreachable!("Whole-system potentials require their own evaluator")
             }
         },
         // Conventions come from data, including caller-supplied classical force fields.
@@ -93,12 +99,26 @@ pub fn make_topology(
         ));
     }
 
-    let cfg = topology_config(set, water);
+    let mut cfg = topology_config(set, water);
+    let mut mixed_opls = false;
+    if set.family == ForceFieldFamily::Opls {
+        let mut rules = molecules
+            .iter()
+            .filter_map(|(_, mol, _)| mol.explicit_params.as_ref().map(|p| p.lj_combining));
+        let system_rule = set.nonbonded_rules.lj_combining.for_system(rules.clone());
+        if system_rule == LjCombiningRule::LorentzBerthelot {
+            cfg.defaults_override.as_mut().unwrap().0 = 2;
+        } else {
+            mixed_opls = rules.any(|rule| rule == LjCombiningRule::LorentzBerthelot);
+        }
+    }
+
     let mut s = cfg.defaults_text();
     s.push_str("[ atomtypes ]\n");
     let mut type_map = HashMap::<String, Vec<String>>::new();
     let mut export_types = Vec::with_capacity(molecules.len());
     let mut nbfix = set.nonbonded_rules.nbfix.clone();
+    let mut resp_types = Vec::new();
 
     // grompp allocates n² tables over atom types, so per-atom types exhaust memory on
     // large proteins. Atoms share a type when everything a type controls matches: the
@@ -115,6 +135,7 @@ pub fn make_topology(
             return Err(ParamError::new("Invalid explicit parameter lengths"));
         }
         nbfix.extend(p.nbfix.clone());
+        let resp_lj = mixed_opls && p.lj_combining == LjCombiningRule::LorentzBerthelot;
 
         // (grid, position) for each CMAP the atom is in. Grids compare by value across molecules.
         let mut cmap_roles = vec![Vec::new(); mol.atoms.len()];
@@ -124,7 +145,10 @@ pub fn make_topology(
                 grids.push(grid);
                 grids.len() - 1
             });
-            for (pos, i) in [ids[0], ids[1], ids[2], ids[3], ids[7]].into_iter().enumerate() {
+            for (pos, i) in [ids[0], ids[1], ids[2], ids[3], ids[7]]
+                .into_iter()
+                .enumerate()
+            {
                 cmap_roles[i].push((gi, pos));
             }
         }
@@ -138,6 +162,7 @@ pub fn make_topology(
                 p.masses[i].to_bits(),
                 p.lj[i].0.to_bits(),
                 p.lj[i].1.to_bits(),
+                resp_lj,
                 roles,
             );
             if let Some(existing) = shared_types.get(&key) {
@@ -148,6 +173,9 @@ pub fn make_topology(
             // Named after the first atom using it; LigParGen's cache relies on this.
             let t = format!("DYN_{mi}_{i}");
             shared_types.insert(key, t.clone());
+            if resp_lj && p.lj[i].1 > 0. {
+                resp_types.push((t.clone(), p.lj[i]));
+            }
 
             if let Some(original) = &a.force_field_type {
                 type_map
@@ -177,16 +205,51 @@ pub fn make_topology(
         .entry(w.anion.ff_type.to_string())
         .or_default()
         .push("BF_CL".into());
-    s.push_str("\n[ nonbond_params ]\n");
+    let mut pair_lj = BTreeMap::new();
+    let mut set_lj = |x: &str, y: &str, lj| {
+        pair_lj.insert((x.min(y).to_owned(), x.max(y).to_owned()), lj);
+    };
+    let solvent_types = [
+        ("BF_NA", (w.cation.lj_sigma, w.cation.lj_eps)),
+        ("BF_CL", (w.anion.lj_sigma, w.anion.lj_eps)),
+    ];
+    let water_types = [
+        ("BF_OW", (w.lj_sigma_o, w.lj_eps_o)),
+        ("BF_HW", (w.lj_sigma_h, w.lj_eps_h)),
+    ];
+
+    // GROMACS has one default rule. Write overrides for RESP pairs in a mixed system.
+    for (i, (a, (sa, ea))) in resp_types.iter().enumerate() {
+        let partners = resp_types[i + 1..]
+            .iter()
+            .map(|(name, lj)| (name.as_str(), *lj))
+            .chain(solvent_types)
+            .chain(water_types.into_iter().filter(|_| include_water));
+        for (b, (sb, eb)) in partners {
+            if *sa != sb && eb > 0. {
+                set_lj(
+                    a,
+                    b,
+                    LjCombiningRule::LorentzBerthelot.combine(*sa, *ea, sb, eb),
+                );
+            }
+        }
+    }
+
     for ((a, b), (sigma, epsilon)) in nbfix {
         if let (Some(aa), Some(bb)) = (type_map.get(&a), type_map.get(&b)) {
             for x in aa {
                 for y in bb {
-                    writeln!(s, "{x} {y} 1 {:.12e} {:.12e}", sigma / 10., epsilon * 4.184).unwrap();
+                    set_lj(x, y, (sigma, epsilon));
                 }
             }
         }
     }
+    s.push_str("\n[ nonbond_params ]\n");
+    for ((x, y), (sigma, epsilon)) in pair_lj {
+        writeln!(s, "{x} {y} 1 {:.12e} {:.12e}", sigma / 10., epsilon * 4.184).unwrap();
+    }
+
     // GROMACS CMAP uses five consecutive atoms, and matches grids by their types.
     // Types encode CMAP roles, so each type tuple is written once.
     let mut cmap_types = String::new();
