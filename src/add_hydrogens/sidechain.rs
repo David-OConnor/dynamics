@@ -58,6 +58,7 @@ pub enum Sidechain {
     Trp(Trp),
     /// Sec is not one of the most-common 20.
     Sec(Sec),
+    Cit(Arg),
 }
 
 impl Default for Sidechain {
@@ -69,15 +70,20 @@ impl Default for Sidechain {
 impl Display for Sidechain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Arg(aa) => {
+            Self::Arg(aa) | Self::Cit(aa) => {
                 write!(
                     f,
-                    "Arg (R)\nχ1: {:.2}τ χ2: {:.2}τ χ3: {:.2}τ χ4: {:.2}τ χ5: {:.2}τ",
+                    "{}\nχ1: {:.2}τ χ2: {:.2}τ χ3: {:.2}τ χ4: {:.2}τ χ5: {:.2}τ",
+                    if matches!(self, Self::Cit(_)) {
+                        "Cit"
+                    } else {
+                        "Arg (R)"
+                    },
                     aa.χ_1 / TAU,
                     aa.χ_2 / TAU,
                     aa.χ_3 / TAU,
                     aa.χ_4 / TAU,
-                    aa.χ_5
+                    aa.χ_5 / TAU
                 )
             }
             Self::His(aa) => {
@@ -215,6 +221,7 @@ impl Sidechain {
     pub fn from_aa_type(aa_type: AminoAcid) -> Self {
         match aa_type {
             AminoAcid::Arg => Self::Arg(Default::default()),
+            AminoAcid::Cit => Self::Cit(Default::default()),
             AminoAcid::His => Self::His(Default::default()),
             AminoAcid::Lys => Self::Lys(Default::default()),
             AminoAcid::Asp => Self::Asp(Default::default()),
@@ -243,6 +250,7 @@ impl Sidechain {
     pub fn from_ident_single_letter(ident: &str) -> Option<Self> {
         match ident {
             "R" => Some(Self::Arg(Default::default())),
+            "CIR" | "CIT" => Some(Self::Cit(Default::default())),
             "H" => Some(Self::His(Default::default())),
             "K" => Some(Self::Lys(Default::default())),
             "D" => Some(Self::Asp(Default::default())),
@@ -271,6 +279,7 @@ impl Sidechain {
     pub fn aa_type(&self) -> AminoAcid {
         match self {
             Self::Arg(_) => AminoAcid::Arg,
+            Self::Cit(_) => AminoAcid::Cit,
             Self::His(_) => AminoAcid::His,
             Self::Lys(_) => AminoAcid::Lys,
             Self::Asp(_) => AminoAcid::Asp,
@@ -297,6 +306,7 @@ impl Sidechain {
     pub fn aa_name(&self) -> &str {
         match self {
             Self::Arg(_) => "Arg (R)",
+            Self::Cit(_) => "Cit (X)",
             Self::His(_) => "His (H)",
             Self::Lys(_) => "Lys (K)",
             Self::Asp(_) => "Asp (D)",
@@ -323,6 +333,7 @@ impl Sidechain {
     pub fn aa_ident_single_letter(&self) -> &str {
         match self {
             Self::Arg(_) => "R",
+            Self::Cit(_) => "X",
             Self::His(_) => "H",
             Self::Lys(_) => "K",
             Self::Asp(_) => "D",
@@ -348,7 +359,7 @@ impl Sidechain {
 
     pub fn get_χ1(&self) -> Option<f64> {
         match self {
-            Self::Arg(aa) => Some(aa.χ_1),
+            Self::Arg(aa) | Self::Cit(aa) => Some(aa.χ_1),
             Self::His(aa) => Some(aa.χ_1),
             Self::Lys(aa) => Some(aa.χ_1),
             Self::Asp(aa) => Some(aa.χ_1),
@@ -372,7 +383,7 @@ impl Sidechain {
 
     pub fn get_χ2(&self) -> Option<f64> {
         match self {
-            Self::Arg(aa) => Some(aa.χ_2),
+            Self::Arg(aa) | Self::Cit(aa) => Some(aa.χ_2),
             Self::His(aa) => Some(aa.χ_2),
             Self::Lys(aa) => Some(aa.χ_2),
             Self::Asp(aa) => Some(aa.χ_2),
@@ -390,7 +401,7 @@ impl Sidechain {
     }
     pub fn get_χ3(&self) -> Option<f64> {
         match self {
-            Self::Arg(aa) => Some(aa.χ_3),
+            Self::Arg(aa) | Self::Cit(aa) => Some(aa.χ_3),
             Self::Lys(aa) => Some(aa.χ_3),
             Self::Glu(aa) => Some(aa.χ_3),
             Self::Gln(aa) => Some(aa.χ_3),
@@ -400,21 +411,21 @@ impl Sidechain {
     }
     pub fn get_χ4(&self) -> Option<f64> {
         match self {
-            Self::Arg(aa) => Some(aa.χ_4),
+            Self::Arg(aa) | Self::Cit(aa) => Some(aa.χ_4),
             Self::Lys(aa) => Some(aa.χ_4),
             _ => None,
         }
     }
     pub fn get_χ5(&self) -> Option<f64> {
         match self {
-            Self::Arg(aa) => Some(aa.χ_5),
+            Self::Arg(aa) | Self::Cit(aa) => Some(aa.χ_5),
             _ => None,
         }
     }
 
     pub fn get_mut_χ1(&mut self) -> Option<&mut f64> {
         match self {
-            Self::Arg(aa) => Some(&mut aa.χ_1),
+            Self::Arg(aa) | Self::Cit(aa) => Some(&mut aa.χ_1),
             Self::His(aa) => Some(&mut aa.χ_1),
             Self::Lys(aa) => Some(&mut aa.χ_1),
             Self::Asp(aa) => Some(&mut aa.χ_1),
@@ -438,7 +449,7 @@ impl Sidechain {
 
     pub fn get_mut_χ2(&mut self) -> Option<&mut f64> {
         match self {
-            Self::Arg(aa) => Some(&mut aa.χ_2),
+            Self::Arg(aa) | Self::Cit(aa) => Some(&mut aa.χ_2),
             Self::His(aa) => Some(&mut aa.χ_2),
             Self::Lys(aa) => Some(&mut aa.χ_2),
             Self::Asp(aa) => Some(&mut aa.χ_2),
@@ -456,7 +467,7 @@ impl Sidechain {
     }
     pub fn get_mut_χ3(&mut self) -> Option<&mut f64> {
         match self {
-            Self::Arg(aa) => Some(&mut aa.χ_3),
+            Self::Arg(aa) | Self::Cit(aa) => Some(&mut aa.χ_3),
             Self::Lys(aa) => Some(&mut aa.χ_3),
             Self::Glu(aa) => Some(&mut aa.χ_3),
             Self::Gln(aa) => Some(&mut aa.χ_3),
@@ -466,21 +477,21 @@ impl Sidechain {
     }
     pub fn get_mut_χ4(&mut self) -> Option<&mut f64> {
         match self {
-            Self::Arg(aa) => Some(&mut aa.χ_4),
+            Self::Arg(aa) | Self::Cit(aa) => Some(&mut aa.χ_4),
             Self::Lys(aa) => Some(&mut aa.χ_4),
             _ => None,
         }
     }
     pub fn get_mut_χ5(&mut self) -> Option<&mut f64> {
         match self {
-            Self::Arg(aa) => Some(&mut aa.χ_5),
+            Self::Arg(aa) | Self::Cit(aa) => Some(&mut aa.χ_5),
             _ => None,
         }
     }
 
     pub fn add_to_χ1(&mut self, val: f64) {
         match self {
-            Self::Arg(aa) => aa.χ_1 += val,
+            Self::Arg(aa) | Self::Cit(aa) => aa.χ_1 += val,
             Self::His(aa) => aa.χ_1 += val,
             Self::Lys(aa) => aa.χ_1 += val,
             Self::Asp(aa) => aa.χ_1 += val,
@@ -504,7 +515,7 @@ impl Sidechain {
 
     pub fn add_to_χ2(&mut self, val: f64) {
         match self {
-            Self::Arg(aa) => aa.χ_2 += val,
+            Self::Arg(aa) | Self::Cit(aa) => aa.χ_2 += val,
             Self::His(aa) => aa.χ_2 += val,
             Self::Lys(aa) => aa.χ_2 += val,
             Self::Asp(aa) => aa.χ_2 += val,
@@ -522,7 +533,7 @@ impl Sidechain {
     }
     pub fn add_to_χ3(&mut self, val: f64) {
         match self {
-            Self::Arg(aa) => aa.χ_3 += val,
+            Self::Arg(aa) | Self::Cit(aa) => aa.χ_3 += val,
             Self::Lys(aa) => aa.χ_3 += val,
             Self::Glu(aa) => aa.χ_3 += val,
             Self::Gln(aa) => aa.χ_3 += val,
@@ -532,13 +543,13 @@ impl Sidechain {
     }
     pub fn _add_to_χ4(&mut self, val: f64) {
         match self {
-            Self::Arg(aa) => aa.χ_4 += val,
+            Self::Arg(aa) | Self::Cit(aa) => aa.χ_4 += val,
             Self::Lys(aa) => aa.χ_4 += val,
             _ => (),
         }
     }
     pub fn _add_to_χ5(&mut self, val: f64) {
-        if let Self::Arg(aa) = self {
+        if let Self::Arg(aa) | Self::Cit(aa) = self {
             aa.χ_5 += val;
         }
     }

@@ -28,9 +28,26 @@ pub type NucleicAcidFfChargeMap = HashMap<NucleotideTemplate, Vec<ChargeParams>>
 // Proteins and amino acids:
 const PARM_19: &str = include_str!("../../../param_data/amber/parm19.dat"); // Bonded, and LJ
 const FRCMOD_FF19SB: &str = include_str!("../../../param_data/amber/frcmod.ff19SB"); // Bonded, and LJ: overrides and new types
-pub const AMINO_19: &str = include_str!("../../../param_data/amber/amino19.lib"); // Charge; internal residues
-pub const AMINO_NT12: &str = include_str!("../../../param_data/amber/aminont12.lib"); // Charge; protonated N-terminus residues
-pub const AMINO_CT12: &str = include_str!("../../../param_data/amber/aminoct12.lib"); // Charge; protonated C-terminus residues
+// Experimental CIR extension. ARG template, NH1 replaced by O at 1.23 Å.
+// Psi4 HF/6-31G* ESP, chi1 offsets 0 and ±120°. ACE/NME caps fixed where present.
+// Four shells (1.4 to 2.0 by 0.2) at 1 point/Å². H/C/N/O radii 1.2/1.7/1.55/1.5 Å.
+// Single-stage hyperbolic restraint on heavy atoms (a=0.0005, b=0.1).
+// Group equivalent H and terminal O atoms. Fix internal N/H/C/O to peptide values.
+pub const AMINO_19: &str = concat!(
+    include_str!("../../../param_data/amber/amino19.lib"),
+    "\n",
+    include_str!("../../../param_data/amber/cir.lib"),
+); // Charge; internal residues
+pub const AMINO_NT12: &str = concat!(
+    include_str!("../../../param_data/amber/aminont12.lib"),
+    "\n",
+    include_str!("../../../param_data/amber/ncir.lib"),
+); // Charge; protonated N-terminus residues
+pub const AMINO_CT12: &str = concat!(
+    include_str!("../../../param_data/amber/aminoct12.lib"),
+    "\n",
+    include_str!("../../../param_data/amber/ccir.lib"),
+); // Charge; protonated C-terminus residues
 
 // Ligands/small organic molecules: *General Amber Force Fields*.
 const GAFF2: &str = include_str!("../../../param_data/amber/gaff2.dat");
@@ -168,7 +185,13 @@ impl AmberSet {
         let parm19 = ForceFieldParams::from_dat(PARM_19)?;
 
         let peptide_frcmod = ForceFieldParams::from_frcmod(FRCMOD_FF19SB)?;
-        result.peptide = Some(merge_params(&parm19, &peptide_frcmod));
+        let mut peptide = merge_params(&parm19, &peptide_frcmod);
+        // Urea N-C-N bending term from GAFF2 (n-c-n).
+        let urea = bio_files::md_params::AngleBendingParams::from_line(
+            "N -C -N    73.03      116.17    CIR urea",
+        )?;
+        peptide.angle.entry(urea.atom_types.clone()).or_insert(urea);
+        result.peptide = Some(peptide);
 
         {
             let internal = parse_lib_peptide(AMINO_19)?;

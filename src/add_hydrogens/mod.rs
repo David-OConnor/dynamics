@@ -250,6 +250,7 @@ pub(crate) fn h_type_in_res_sidechain(
         AtomTypeInRes::CZ | AtomTypeInRes::CZ1 | AtomTypeInRes::CZ2 | AtomTypeInRes::CZ3 => 'Z',
         AtomTypeInRes::OD1 | AtomTypeInRes::OD2 => 'D',
         AtomTypeInRes::OG | AtomTypeInRes::OG1 | AtomTypeInRes::OG2 => 'G',
+        AtomTypeInRes::OZ => return Ok(None),
         AtomTypeInRes::OH => 'H',
         AtomTypeInRes::OE1 | AtomTypeInRes::OE2 => 'E',
         AtomTypeInRes::ND1 | AtomTypeInRes::ND2 => 'D',
@@ -278,7 +279,7 @@ pub(crate) fn h_type_in_res_sidechain(
                 return Ok(Some(AtomTypeInRes::H(format!("HG{digit}"))));
             }
         }
-        AminoAcid::Arg => {
+        AminoAcid::Arg | AminoAcid::Cit => {
             if *parent_tir == AtomTypeInRes::NH2 {
                 let digit = h_num_this_parent + 21;
                 return Ok(Some(AtomTypeInRes::H(format!("HH{digit}"))));

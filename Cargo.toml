@@ -90,7 +90,7 @@ cuda_setup = { version = "0.1.10", optional = true }
 lin_alg = { path = "../../lin_alg" }
 ewald = { path = "../ewald" }
 bio_files = { path = "../bio_files" }
-#na_seq = { path = "../na_seq" }
+na_seq = { path = "../na_seq" }
 
 
 [features]
